@@ -1,0 +1,6 @@
+/target/
+/.cache/
+*.dll
+*.fastpdf.json
+*_annotated.pdf
+.vercel/

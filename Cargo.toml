@@ -1,0 +1,32 @@
+[package]
+name = "fastpdf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Minimal, snappy PDF viewer and annotator for brushing through class notes"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "wgpu", "accesskit"] }
+egui = { version = "0.38.0", features = ["default_fonts"] }
+egui_extras = { version = "0.38.0", default-features = false, features = ["svg"] }
+
+fastframe-dirs = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-file = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-graphics = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0", features = ["wgpu"] }
+fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-scroll = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-titlebar = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-ui = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+
+log = "0.4"
+pdfium-render = "0.9.8"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
