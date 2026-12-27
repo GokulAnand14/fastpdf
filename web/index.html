@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>fastpdf — Minimal Rust PDF Viewer</title>
   <meta name="description" content="Snappy, Liquid Glass Rust PDF viewer and annotator for brushing through class notes." />
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" href="/favicon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600&family=Quicksand:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -549,15 +551,16 @@
             <polyline points="7 10 12 15 17 10"/>
             <line x1="12" y1="15" x2="12" y2="3"/>
           </svg>
-          <span id="download-label">Download Releases</span>
+          <span id="download-label">Download Installer</span>
         </a>
         <a
           class="btn-repo"
+          id="portable-btn"
           href="https://github.com/GokulAnand14/fastpdf/releases"
           target="_blank"
           rel="noopener noreferrer"
         >
-          Release Notes
+          Portable (.zip)
         </a>
         <a
           class="btn-repo"
@@ -596,21 +599,35 @@
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           if (!data || !data.tag_name) return;
-          const asset = Array.isArray(data.assets) ? data.assets[0] : null;
+          const assets = Array.isArray(data.assets) ? data.assets : [];
+          const setupAsset = assets.find((a) => /setup.*\.exe$/i.test(a.name));
+          const zipAsset = assets.find((a) => /\.zip$/i.test(a.name));
+          const primary = setupAsset || zipAsset || assets[0];
+
           const meta = document.getElementById('release-meta');
           const label = document.getElementById('download-label');
           const btn = document.getElementById('download-btn');
-          if (asset && asset.size) {
-            const mb = (asset.size / (1024 * 1024)).toFixed(1);
+          const portableBtn = document.getElementById('portable-btn');
+
+          if (primary && primary.size) {
+            const mb = (primary.size / (1024 * 1024)).toFixed(1);
             meta.textContent = `${data.tag_name} · ${mb} MB · Windows x64`;
           } else {
             meta.textContent = `${data.tag_name} · Windows x64`;
           }
-          label.textContent = `Download ${data.tag_name}`;
-          if (asset && asset.browser_download_url) {
-            btn.href = asset.browser_download_url;
+          label.textContent = setupAsset
+            ? `Download Installer (${data.tag_name})`
+            : `Download ${data.tag_name}`;
+
+          if (primary && primary.browser_download_url) {
+            btn.href = primary.browser_download_url;
           } else if (data.html_url) {
             btn.href = data.html_url;
+          }
+          if (zipAsset && zipAsset.browser_download_url) {
+            portableBtn.href = zipAsset.browser_download_url;
+          } else if (data.html_url) {
+            portableBtn.href = data.html_url;
           }
         })
         .catch(() => {});

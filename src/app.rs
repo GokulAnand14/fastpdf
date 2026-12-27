@@ -691,9 +691,9 @@ impl FastPdfApp {
         let alpha = self.hud_alpha;
         let slide_top = -8.0 * (1.0 - alpha);
 
-        // Top-left Liquid Glass capsule: macOS traffic lights + doc title + Open
+        // Top-right Liquid Glass capsule: doc title + Open + macOS traffic lights
         if !is_fs {
-            self.show_mac_left_pill(&ctx, alpha, slide_top);
+            self.show_mac_right_pill(&ctx, alpha, slide_top);
         }
 
         // Top-center Liquid Glass capsule: compact tools + Grid + Export + Fullscreen
@@ -707,13 +707,13 @@ impl FastPdfApp {
         }
     }
 
-    fn show_mac_left_pill(&mut self, ctx: &egui::Context, alpha: f32, slide_y: f32) {
+    fn show_mac_right_pill(&mut self, ctx: &egui::Context, alpha: f32, slide_y: f32) {
         let t = tokens(ctx);
         let has_doc = !self.pages.is_empty();
 
-        egui::Area::new(egui::Id::unique("fastpdf-mac-left-pill"))
+        egui::Area::new(egui::Id::unique("fastpdf-mac-right-pill"))
             .order(Order::Foreground)
-            .anchor(egui::Align2::LEFT_TOP, vec2(14.0, 12.0 + slide_y))
+            .anchor(egui::Align2::RIGHT_TOP, vec2(-14.0, 12.0 + slide_y))
             .show(ctx, |ui| {
                 let glass_idx = ui.painter().add(Shape::Noop);
                 let inner_resp = Frame::new()
@@ -722,7 +722,42 @@ impl FastPdfApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                            // macOS-style traffic lights (Close, Minimize, Fullscreen/Zoom)
+                            let title_text = if has_doc {
+                                trim_title(&self.pdf_title, 18)
+                            } else {
+                                "fastpdf".to_owned()
+                            };
+                            ui.add(
+                                Label::new(title_text)
+                                    .font(TextRole::Headline)
+                                    .color(t.foreground.gamma_multiply(alpha))
+                                    .max_lines(1),
+                            );
+
+                            if self.glass_icon_button(
+                                ui,
+                                Icon::Open,
+                                false,
+                                t.foreground.gamma_multiply(0.88 * alpha),
+                                alpha,
+                                "Open PDF",
+                                Some("Ctrl+O"),
+                            ) {
+                                self.pick_and_open_pdf();
+                            }
+
+                            // Subtle glass divider
+                            let (div_rect, _) =
+                                ui.allocate_exact_size(vec2(1.0, 14.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [div_rect.center_top(), div_rect.center_bottom()],
+                                Stroke::new(
+                                    1.0,
+                                    t.foreground.gamma_multiply(0.16 * alpha),
+                                ),
+                            );
+
+                            // macOS-style traffic lights on the right (Minimize, Fullscreen, Close)
                             let (lights_rect, lights_resp) =
                                 ui.allocate_exact_size(vec2(54.0, 16.0), Sense::hover());
                             let group_hovered = lights_resp.hovered();
@@ -730,21 +765,21 @@ impl FastPdfApp {
                             let dots = [
                                 (
                                     pos2(lights_rect.left() + 7.0, lights_rect.center().y),
-                                    Color32::from_rgb(255, 95, 87),
-                                    "Close",
-                                    0u8,
-                                ),
-                                (
-                                    pos2(lights_rect.left() + 26.0, lights_rect.center().y),
                                     Color32::from_rgb(254, 188, 46),
                                     "Minimize",
                                     1u8,
                                 ),
                                 (
-                                    pos2(lights_rect.left() + 45.0, lights_rect.center().y),
+                                    pos2(lights_rect.left() + 26.0, lights_rect.center().y),
                                     Color32::from_rgb(40, 200, 64),
                                     "Fullscreen",
                                     2u8,
+                                ),
+                                (
+                                    pos2(lights_rect.left() + 45.0, lights_rect.center().y),
+                                    Color32::from_rgb(255, 95, 87),
+                                    "Close",
+                                    0u8,
                                 ),
                             ];
 
@@ -764,16 +799,16 @@ impl FastPdfApp {
                                     6.0,
                                     Stroke::new(
                                         0.8,
-                                        Color32::from_black_alpha((60.0 * alpha) as u8),
+                                        Color32::from_black_alpha((75.0 * alpha) as u8),
                                     ),
                                 );
 
                                 if show_glyph {
                                     let glyph_col = Color32::from_rgba_unmultiplied(
-                                        28,
-                                        16,
-                                        16,
-                                        (210.0 * alpha) as u8,
+                                        18,
+                                        12,
+                                        12,
+                                        (220.0 * alpha) as u8,
                                     );
                                     let s = Stroke::new(1.3, glyph_col);
                                     match kind {
@@ -836,41 +871,6 @@ impl FastPdfApp {
                                 Tooltip::new(label)
                                     .placement(TooltipPlacement::Bottom)
                                     .show(resp);
-                            }
-
-                            // Subtle glass divider
-                            let (div_rect, _) =
-                                ui.allocate_exact_size(vec2(1.0, 14.0), Sense::hover());
-                            ui.painter().line_segment(
-                                [div_rect.center_top(), div_rect.center_bottom()],
-                                Stroke::new(
-                                    1.0,
-                                    t.foreground.gamma_multiply(0.16 * alpha),
-                                ),
-                            );
-
-                            let title_text = if has_doc {
-                                trim_title(&self.pdf_title, 26)
-                            } else {
-                                "fastpdf".to_owned()
-                            };
-                            ui.add(
-                                Label::new(title_text)
-                                    .font(TextRole::Headline)
-                                    .color(t.foreground.gamma_multiply(alpha))
-                                    .max_lines(1),
-                            );
-
-                            if self.glass_icon_button(
-                                ui,
-                                Icon::Open,
-                                false,
-                                t.foreground.gamma_multiply(0.85 * alpha),
-                                alpha,
-                                "Open PDF",
-                                Some("Ctrl+O"),
-                            ) {
-                                self.pick_and_open_pdf();
                             }
                         });
                     });
@@ -990,6 +990,67 @@ impl FastPdfApp {
                                 {
                                     self.last_edit_at = Some(Instant::now());
                                     self.go_to_page(p);
+                                }
+                            }
+
+                            if self.view_mode != ViewMode::Grid {
+                                ui.add(Separator::vertical().length(14.0));
+                                ui.add_space(2.0);
+
+                                if self.glass_icon_button(
+                                    ui,
+                                    Icon::ZoomOut,
+                                    false,
+                                    fg,
+                                    alpha,
+                                    "Zoom out",
+                                    Some("Ctrl+-"),
+                                ) {
+                                    self.fit_mode = false;
+                                    self.zoom_target = (self.zoom_target / 1.2).clamp(0.25, 5.0);
+                                }
+
+                                let zoom_label = if self.fit_mode {
+                                    "Fit".to_owned()
+                                } else {
+                                    format!("{:.0}%", self.zoom_target * 100.0)
+                                };
+                                let (zrect, zresp) =
+                                    ui.allocate_exact_size(vec2(38.0, 22.0), Sense::click());
+                                if zresp.hovered() {
+                                    let fill = if self.dark_mode {
+                                        Color32::from_white_alpha((24.0 * alpha) as u8)
+                                    } else {
+                                        Color32::from_black_alpha((14.0 * alpha) as u8)
+                                    };
+                                    ui.painter().rect_filled(zrect, CornerRadius::same(99), fill);
+                                }
+                                ui.painter().text(
+                                    zrect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    zoom_label,
+                                    egui::FontId::proportional(11.5),
+                                    if self.fit_mode { muted } else { fg },
+                                );
+                                if zresp.clicked() {
+                                    self.reset_zoom();
+                                }
+                                Tooltip::new("Reset zoom to fit")
+                                    .shortcut("Ctrl+0")
+                                    .placement(TooltipPlacement::Bottom)
+                                    .show(zresp);
+
+                                if self.glass_icon_button(
+                                    ui,
+                                    Icon::ZoomIn,
+                                    false,
+                                    fg,
+                                    alpha,
+                                    "Zoom in",
+                                    Some("Ctrl++"),
+                                ) {
+                                    self.fit_mode = false;
+                                    self.zoom_target = (self.zoom_target * 1.2).clamp(0.25, 5.0);
                                 }
                             }
 
@@ -1429,7 +1490,7 @@ impl FastPdfApp {
             .order(Order::Foreground)
             .fixed_pos(pos2(
                 (screen.right() - 336.0).max(screen.left() + 12.0),
-                14.0,
+                58.0,
             ))
             .show(ctx, |ui| {
                 let glass_idx = ui.painter().add(Shape::Noop);
@@ -1592,8 +1653,13 @@ impl FastPdfApp {
 
     fn show_central(&mut self, ui: &mut Ui) {
         let t = tokens(ui.ctx());
+        let bg = if self.dark_mode {
+            Color32::from_rgb(5, 5, 7)
+        } else {
+            t.background
+        };
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(t.background).inner_margin(Margin::ZERO))
+            .frame(Frame::new().fill(bg).inner_margin(Margin::ZERO))
             .show(ui, |ui| {
                 if let Some(err) = self.fatal_error.clone() {
                     self.show_fatal_error(ui, &err);
@@ -2132,31 +2198,31 @@ fn paint_liquid_glass_at(
 
     // Ambient floating shadow
     shapes.push(Shape::rect_filled(
-        rect.translate(vec2(0.0, 5.0)).expand(2.0),
+        rect.translate(vec2(0.0, 6.0)).expand(2.5),
         radius,
-        Color32::from_black_alpha(((if dark { 70.0 } else { 28.0 }) * alpha) as u8),
+        Color32::from_black_alpha(((if dark { 118.0 } else { 32.0 }) * alpha) as u8),
     ));
     shapes.push(Shape::rect_filled(
-        rect.translate(vec2(0.0, 1.5)),
+        rect.translate(vec2(0.0, 2.0)),
         radius,
-        Color32::from_black_alpha(((if dark { 55.0 } else { 18.0 }) * alpha) as u8),
+        Color32::from_black_alpha(((if dark { 88.0 } else { 20.0 }) * alpha) as u8),
     ));
 
-    // Translucent tinted glass body
+    // Deep obsidian translucent glass body
     let body = if dark {
-        Color32::from_rgba_unmultiplied(24, 26, 31, (166.0 * alpha) as u8)
+        Color32::from_rgba_unmultiplied(7, 8, 10, (224.0 * alpha) as u8)
     } else {
-        Color32::from_rgba_unmultiplied(248, 249, 252, (196.0 * alpha) as u8)
+        Color32::from_rgba_unmultiplied(248, 249, 252, (206.0 * alpha) as u8)
     };
     shapes.push(Shape::rect_filled(rect, radius, body));
 
     // Specular upper refraction sheen
     let sheen_rect = Rect::from_min_max(
         rect.min + vec2(2.0, 1.0),
-        pos2(rect.right() - 2.0, rect.top() + rect.height() * 0.48),
+        pos2(rect.right() - 2.0, rect.top() + rect.height() * 0.44),
     );
     let sheen = if dark {
-        Color32::from_white_alpha((18.0 * alpha) as u8)
+        Color32::from_white_alpha((12.0 * alpha) as u8)
     } else {
         Color32::from_white_alpha((88.0 * alpha) as u8)
     };
@@ -2164,7 +2230,7 @@ fn paint_liquid_glass_at(
 
     // Luminous glass rim
     let rim = if dark {
-        Color32::from_white_alpha((58.0 * alpha) as u8)
+        Color32::from_white_alpha((38.0 * alpha) as u8)
     } else {
         Color32::from_white_alpha((185.0 * alpha) as u8)
     };

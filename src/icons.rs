@@ -11,6 +11,8 @@ fastframe_icons::icons! {
         Eraser => "eraser",
         Undo => "undo",
         Export => "file-down",
+        ZoomIn => lucide "plus",
+        ZoomOut => lucide "minus",
         Fullscreen => lucide "maximize-2",
         ExitFullscreen => lucide "minimize-2",
         Close => lucide "x",

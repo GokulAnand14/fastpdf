@@ -1,9 +1,9 @@
 [package]
 name = "fastpdf"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.98"
-description = "Minimal, snappy PDF viewer and annotator for brushing through class notes"
+description = "Minimal, snappy Rust PDF viewer and annotator for brushing through class notes"
 
 [dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "wgpu", "accesskit"] }
@@ -25,6 +25,9 @@ pdfium-render = "0.9.8"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[build-dependencies]
+winresource = "0.1.34"
 
 [profile.release]
 opt-level = 3
