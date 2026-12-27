@@ -4,25 +4,26 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>fastpdf — Minimal Rust PDF Viewer</title>
-  <meta name="description" content="Snappy, distraction-free Rust PDF viewer and annotator for brushing through class notes." />
+  <meta name="description" content="Snappy, Liquid Glass Rust PDF viewer and annotator for brushing through class notes." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600&family=Quicksand:wght@400;500;600&display=swap" rel="stylesheet" />
   <style>
     :root {
       --sand: #e7d8bd;
-      --sand-ink: rgba(124, 107, 81, 0.22);
       --space: #131b19;
       --cream: #ede0c5;
-      --cream-muted: rgba(237, 224, 197, 0.62);
+      --cream-muted: rgba(237, 224, 197, 0.68);
       --taupe-dark: #4b4335;
       --taupe-mid: #6f624c;
       --taupe-light: #9b8b6e;
       --moon-edge: #dfd0b1;
       --moon: #ebe0c6;
       --wine: #7c3136;
-      --wine-hover: #913b41;
+      --wine-hover: #933c42;
       --blush: #c8767d;
+      --px: 0;
+      --py: 0;
     }
 
     * {
@@ -33,13 +34,14 @@
 
     html, body {
       min-height: 100%;
+      overflow-x: hidden;
     }
 
     body {
       min-height: 100dvh;
       display: grid;
       place-items: center;
-      padding: clamp(16px, 4vw, 48px);
+      padding: clamp(14px, 3.6vw, 44px);
       background-color: var(--sand);
       background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cg fill='none' stroke='%239b8767' stroke-opacity='0.22' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='28,18 38,34 18,34'/%3E%3Ccircle cx='115' cy='28' r='5'/%3E%3Cpolygon points='185,22 197,29 193,43 177,43 173,29'/%3E%3Cpath d='M18 96 l8 -6 l6 9 l9 -6'/%3E%3Crect x='92' y='88' width='12' height='12' rx='1'/%3E%3Cpath d='M174 102 a8 8 0 1 1 6 5 a5 5 0 1 1 -4 -3'/%3E%3Ccircle cx='46' cy='168' r='6'/%3E%3Cpath d='M118 158 l12 10'/%3E%3Cpath d='M172 174 l9 -8 l7 10 l10 -7'/%3E%3Cpath d='M68 58 q6 -6 12 0'/%3E%3Ccircle cx='146' cy='128' r='2' fill='%239b8767' fill-opacity='0.22'/%3E%3Ccircle cx='66' cy='128' r='2' fill='%239b8767' fill-opacity='0.22'/%3E%3C/g%3E%3C/svg%3E");
       font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
@@ -48,31 +50,43 @@
 
     .stage {
       position: relative;
-      width: 100%;
-      max-width: 940px;
-      aspect-ratio: 16 / 10;
-      min-height: 500px;
-      background: var(--space);
+      width: min(100%, 960px);
+      min-height: clamp(520px, 68dvh, 640px);
+      background: radial-gradient(circle at 50% 30%, #192421 0%, var(--space) 72%);
       overflow: hidden;
       box-shadow:
-        0 28px 65px rgba(19, 27, 25, 0.34),
-        0 6px 18px rgba(19, 27, 25, 0.18);
+        0 30px 70px rgba(19, 27, 25, 0.36),
+        0 8px 20px rgba(19, 27, 25, 0.2),
+        inset 0 1px 0 rgba(237, 224, 197, 0.08);
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: clamp(28px, 5vw, 56px) clamp(20px, 4vw, 48px) clamp(90px, 14vw, 136px);
+      padding: clamp(36px, 5vw, 60px) clamp(20px, 5vw, 56px) clamp(112px, 16vw, 152px);
     }
 
-    /* Starfield & paper grain inside the space card */
-    .sky {
+    /* Subtle cardstock grain over the night sky */
+    .stage::after {
+      content: "";
       position: absolute;
       inset: 0;
       pointer-events: none;
-      z-index: 0;
+      opacity: 0.035;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");
+      z-index: 4;
     }
 
-    /* Layered paper-cut landscape & rocket/astronaut illustrations */
+    .sky {
+      position: absolute;
+      inset: -12px;
+      width: calc(100% + 24px);
+      height: calc(100% + 24px);
+      pointer-events: none;
+      z-index: 0;
+      transform: translate3d(calc(var(--px) * -6px), calc(var(--py) * -6px), 0);
+      transition: transform 0.25s ease-out;
+    }
+
     .diorama {
       position: absolute;
       inset: 0;
@@ -80,6 +94,21 @@
       height: 100%;
       pointer-events: none;
       z-index: 1;
+    }
+
+    .parallax-astro {
+      transform: translate3d(calc(var(--px) * 14px), calc(var(--py) * 10px), 0);
+      transition: transform 0.25s ease-out;
+    }
+
+    .parallax-rocket {
+      transform: translate3d(calc(var(--px) * 10px), calc(var(--py) * 8px), 0);
+      transition: transform 0.25s ease-out;
+    }
+
+    .parallax-clouds {
+      transform: translate3d(calc(var(--px) * 5px), calc(var(--py) * 3px), 0);
+      transition: transform 0.25s ease-out;
     }
 
     .astronaut-float {
@@ -94,6 +123,20 @@
       animation: hoverThrust 4.5s ease-in-out infinite;
     }
 
+    .star-twinkle {
+      animation: twinkle 4.2s ease-in-out infinite;
+    }
+
+    .star-twinkle-delay {
+      animation: twinkle 5.4s ease-in-out 1.8s infinite;
+    }
+
+    .shooting-star {
+      stroke-dasharray: 90;
+      stroke-dashoffset: 90;
+      animation: shoot 7.5s ease-in-out 1.5s infinite;
+    }
+
     @keyframes floatSlow {
       0%, 100% { transform: translateY(0px) rotate(-2deg); }
       50% { transform: translateY(-9px) rotate(2deg); }
@@ -101,58 +144,101 @@
 
     @keyframes hoverThrust {
       0%, 100% { transform: translateY(0px); }
-      50% { transform: translateY(-5px); }
+      50% { transform: translateY(-6px); }
+    }
+
+    @keyframes twinkle {
+      0%, 100% { opacity: 0.45; }
+      50% { opacity: 1; }
+    }
+
+    @keyframes shoot {
+      0%, 78% { stroke-dashoffset: 90; opacity: 0; }
+      84% { opacity: 0.85; }
+      94%, 100% { stroke-dashoffset: -90; opacity: 0; }
     }
 
     @media (prefers-reduced-motion: reduce) {
       .astronaut-float,
-      .rocket-lift {
+      .rocket-lift,
+      .star-twinkle,
+      .star-twinkle-delay,
+      .shooting-star {
         animation: none;
+      }
+      .sky, .parallax-astro, .parallax-rocket, .parallax-clouds {
+        transform: none;
       }
     }
 
     .hero {
       position: relative;
-      z-index: 2;
+      z-index: 3;
       text-align: center;
       max-width: 560px;
+      width: 100%;
       display: flex;
       flex-direction: column;
       align-items: center;
       gap: 14px;
     }
 
+    .release-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(237, 224, 197, 0.08);
+      border: 1px solid rgba(237, 224, 197, 0.18);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      font-size: 0.72rem;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--cream);
+    }
+
+    .release-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--blush);
+      box-shadow: 0 0 8px var(--blush);
+    }
+
     .eyebrow {
       font-family: 'Quicksand', sans-serif;
-      font-size: clamp(0.85rem, 1.5vw, 1.05rem);
+      font-size: clamp(0.82rem, 1.5vw, 1rem);
       font-weight: 500;
       letter-spacing: 0.08em;
       color: var(--cream);
-      opacity: 0.9;
+      opacity: 0.88;
     }
 
     .title {
       font-family: 'Quicksand', sans-serif;
       font-weight: 500;
-      font-size: clamp(3.3rem, 7.5vw, 5.4rem);
-      line-height: 0.96;
+      font-size: clamp(3.1rem, 8vw, 5.4rem);
+      line-height: 0.94;
       letter-spacing: 0.06em;
       color: var(--cream);
-      margin-top: 2px;
     }
 
     .subtitle {
-      font-size: clamp(0.88rem, 1.5vw, 1rem);
-      line-height: 1.55;
+      font-size: clamp(0.88rem, 1.6vw, 1rem);
+      line-height: 1.58;
       color: var(--cream-muted);
-      max-width: 440px;
+      max-width: 430px;
     }
 
     .pillars {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: clamp(16px, 4vw, 38px);
-      margin-top: 6px;
+      gap: clamp(12px, 4vw, 36px);
+      width: 100%;
+      max-width: 440px;
+      margin-top: 4px;
     }
 
     .pillar {
@@ -164,15 +250,15 @@
 
     .pillar-val {
       font-family: 'Quicksand', sans-serif;
-      font-size: clamp(1.05rem, 2vw, 1.35rem);
+      font-size: clamp(1.05rem, 2.2vw, 1.35rem);
       font-weight: 600;
       color: var(--cream);
       letter-spacing: 0.04em;
     }
 
     .pillar-lbl {
-      font-size: 0.65rem;
-      letter-spacing: 0.22em;
+      font-size: 0.62rem;
+      letter-spacing: 0.18em;
       text-transform: uppercase;
       color: var(--cream-muted);
     }
@@ -182,33 +268,38 @@
       flex-wrap: wrap;
       align-items: center;
       justify-content: center;
-      gap: 14px;
-      margin-top: 14px;
+      gap: 12px;
+      margin-top: 10px;
+      width: 100%;
     }
 
     .btn-release {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 10px;
+      min-height: 46px;
       padding: 12px 24px;
       border-radius: 999px;
-      background: var(--wine);
+      background: linear-gradient(180deg, #8b383d 0%, var(--wine) 100%);
       color: var(--cream);
       text-decoration: none;
       font-family: 'Quicksand', sans-serif;
       font-weight: 600;
       font-size: 0.95rem;
       letter-spacing: 0.04em;
-      border: 1px solid rgba(200, 118, 125, 0.45);
-      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(200, 118, 125, 0.55);
+      box-shadow:
+        0 12px 28px rgba(0, 0, 0, 0.36),
+        inset 0 1px 0 rgba(255, 255, 255, 0.22);
       transition: transform 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
     }
 
     .btn-release:hover,
     .btn-release:focus-visible {
-      background: var(--wine-hover);
+      background: linear-gradient(180deg, #9d4248 0%, var(--wine-hover) 100%);
       transform: translateY(-2px);
-      box-shadow: 0 14px 28px rgba(0, 0, 0, 0.42);
+      box-shadow: 0 16px 32px rgba(0, 0, 0, 0.44);
       outline: 2px solid var(--blush);
       outline-offset: 2px;
     }
@@ -216,57 +307,114 @@
     .btn-repo {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 7px;
-      padding: 11px 18px;
+      min-height: 46px;
+      padding: 11px 20px;
       border-radius: 999px;
       color: var(--cream);
       text-decoration: none;
-      font-size: 0.85rem;
+      font-size: 0.86rem;
       letter-spacing: 0.03em;
-      border: 1px solid rgba(237, 224, 197, 0.22);
-      background: rgba(237, 224, 197, 0.06);
-      transition: background-color 0.16s ease, border-color 0.16s ease;
+      border: 1px solid rgba(237, 224, 197, 0.24);
+      background: rgba(237, 224, 197, 0.07);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
     }
 
     .btn-repo:hover,
     .btn-repo:focus-visible {
-      background: rgba(237, 224, 197, 0.14);
-      border-color: rgba(237, 224, 197, 0.48);
+      background: rgba(237, 224, 197, 0.15);
+      border-color: rgba(237, 224, 197, 0.5);
+      transform: translateY(-1px);
       outline: none;
     }
 
-    @media (max-width: 640px) {
+    .keys-strip {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px 14px;
+      margin-top: 6px;
+      font-size: 0.72rem;
+      color: var(--cream-muted);
+    }
+
+    .keys-strip span {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    kbd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.68rem;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(237, 224, 197, 0.1);
+      border: 1px solid rgba(237, 224, 197, 0.2);
+      color: var(--cream);
+    }
+
+    @media (max-width: 720px) {
       .stage {
-        aspect-ratio: auto;
         min-height: 540px;
-        padding-bottom: 120px;
+        padding: 36px 20px 118px;
+      }
+      .parallax-astro {
+        opacity: 0.45;
+      }
+      .parallax-rocket {
+        opacity: 0.55;
+      }
+    }
+
+    @media (max-width: 480px) {
+      body {
+        padding: 10px;
+      }
+      .stage {
+        min-height: calc(100dvh - 20px);
+        padding: 28px 18px 104px;
+      }
+      .actions {
+        flex-direction: column;
+      }
+      .btn-release,
+      .btn-repo {
+        width: 100%;
+        max-width: 280px;
       }
       .pillars {
-        gap: 12px;
+        gap: 8px;
+      }
+      .keys-strip {
+        display: none;
       }
     }
   </style>
 </head>
 <body>
-  <main class="stage" aria-label="fastpdf release showcase">
+  <main class="stage" id="stage" aria-label="fastpdf release showcase">
     <!-- Starry sky -->
     <svg class="sky" viewBox="0 0 940 588" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
       <g fill="#ede0c5">
-        <circle cx="92" cy="74" r="1.4" opacity="0.85"/>
+        <circle class="star-twinkle" cx="92" cy="74" r="1.4" opacity="0.85"/>
         <circle cx="152" cy="48" r="1.8" opacity="0.95"/>
         <circle cx="240" cy="96" r="1.1" opacity="0.65"/>
-        <circle cx="318" cy="54" r="1.5" opacity="0.8"/>
+        <circle class="star-twinkle-delay" cx="318" cy="54" r="1.5" opacity="0.8"/>
         <circle cx="408" cy="82" r="1.1" opacity="0.6"/>
-        <circle cx="520" cy="44" r="1.6" opacity="0.9"/>
+        <circle class="star-twinkle" cx="520" cy="44" r="1.6" opacity="0.9"/>
         <circle cx="628" cy="78" r="1.2" opacity="0.7"/>
         <circle cx="712" cy="52" r="1.8" opacity="0.9"/>
-        <circle cx="842" cy="68" r="1.4" opacity="0.8"/>
+        <circle class="star-twinkle-delay" cx="842" cy="68" r="1.4" opacity="0.8"/>
         <circle cx="878" cy="142" r="1.1" opacity="0.55"/>
         <circle cx="64" cy="212" r="1.2" opacity="0.7"/>
-        <circle cx="195" cy="164" r="1.7" opacity="0.85"/>
+        <circle class="star-twinkle" cx="195" cy="164" r="1.7" opacity="0.85"/>
         <circle cx="288" cy="218" r="1.1" opacity="0.5"/>
         <circle cx="660" cy="184" r="1.2" opacity="0.65"/>
-        <circle cx="748" cy="138" r="1.9" opacity="0.95"/>
+        <circle class="star-twinkle-delay" cx="748" cy="138" r="1.9" opacity="0.95"/>
         <circle cx="892" cy="214" r="1.3" opacity="0.7"/>
         <circle cx="110" cy="296" r="1.1" opacity="0.5"/>
         <circle cx="220" cy="284" r="1.4" opacity="0.6"/>
@@ -275,6 +423,7 @@
         <circle cx="578" cy="108" r="1" opacity="0.5"/>
         <circle cx="352" cy="116" r="1" opacity="0.45"/>
       </g>
+      <line class="shooting-star" x1="250" y1="62" x2="322" y2="96" stroke="#ede0c5" stroke-width="1.4" stroke-linecap="round"/>
     </svg>
 
     <!-- Layered paper-cut landscape, clouds, astronaut, and rocket -->
@@ -289,31 +438,29 @@
       </defs>
 
       <!-- Back smoke / cloud bank -->
-      <path filter="url(#paper-shadow)" fill="#4b4335"
-        d="M0,360 Q44,322 76,356 Q116,336 142,382 Q188,370 212,418 Q256,404 282,456 L0,500 Z" />
-      <path filter="url(#paper-shadow)" fill="#4b4335"
-        d="M940,348 Q892,312 854,352 Q810,334 780,378 Q736,368 712,410 Q672,396 642,442 Q592,424 556,468 L940,510 Z" />
+      <g class="parallax-clouds">
+        <path filter="url(#paper-shadow)" fill="#4b4335"
+          d="M0,360 Q44,322 76,356 Q116,336 142,382 Q188,370 212,418 Q256,404 282,456 L0,500 Z" />
+        <path filter="url(#paper-shadow)" fill="#4b4335"
+          d="M940,348 Q892,312 854,352 Q810,334 780,378 Q736,368 712,410 Q672,396 642,442 Q592,424 556,468 L940,510 Z" />
+      </g>
 
-      <!-- Rocket exhaust plume -->
-      <g class="rocket-lift">
-        <path filter="url(#paper-shadow)" fill="#6f624c"
-          d="M652,478 Q676,412 718,382 Q732,334 762,306 Q778,256 798,236 L822,246 Q828,284 806,322 Q818,366 782,402 Q782,452 742,492 Z" />
-
-        <!-- Paper-cut rocket -->
-        <g transform="translate(806, 198) rotate(14)" filter="url(#soft-shadow)">
-          <!-- Left & right fins -->
-          <path d="M-24,18 Q-44,36 -38,58 L-14,44 Z" fill="#592226" />
-          <path d="M24,18 Q44,36 38,58 L14,44 Z" fill="#592226" />
-          <!-- Rocket body -->
-          <path d="M0,-58 C24,-34 32,8 22,42 L-22,42 C-32,8 -24,-34 0,-58 Z" fill="#7c3136" />
-          <!-- Nose cone -->
-          <path d="M0,-58 C12,-46 18,-32 21,-20 L-21,-20 C-18,-32 -12,-46 0,-58 Z" fill="#c8767d" />
-          <!-- Center fin -->
-          <path d="M0,20 L5,56 L-5,56 Z" fill="#46191d" />
-          <!-- Porthole -->
-          <circle cx="0" cy="0" r="14" fill="#c8767d" />
-          <circle cx="0" cy="0" r="9.5" fill="#131b19" />
-          <circle cx="-3" cy="-3" r="2.2" fill="#ede0c5" opacity="0.7" />
+      <!-- Rocket exhaust & paper-cut rocket -->
+      <g class="parallax-rocket">
+        <g class="rocket-lift">
+          <path filter="url(#paper-shadow)" fill="#6f624c"
+            d="M652,478 Q676,412 718,382 Q732,334 762,306 Q778,256 798,236 L822,246 Q828,284 806,322 Q818,366 782,402 Q782,452 742,492 Z" />
+          <g transform="translate(806, 198) rotate(14)" filter="url(#soft-shadow)">
+            <ellipse cx="0" cy="48" rx="11" ry="7" fill="#c8767d" opacity="0.6" />
+            <path d="M-24,18 Q-44,36 -38,58 L-14,44 Z" fill="#592226" />
+            <path d="M24,18 Q44,36 38,58 L14,44 Z" fill="#592226" />
+            <path d="M0,-58 C24,-34 32,8 22,42 L-22,42 C-32,8 -24,-34 0,-58 Z" fill="#7c3136" />
+            <path d="M0,-58 C12,-46 18,-32 21,-20 L-21,-20 C-18,-32 -12,-46 0,-58 Z" fill="#c8767d" />
+            <path d="M0,20 L5,56 L-5,56 Z" fill="#46191d" />
+            <circle cx="0" cy="0" r="14" fill="#c8767d" />
+            <circle cx="0" cy="0" r="9.5" fill="#131b19" />
+            <circle cx="-3" cy="-3" r="2.2" fill="#ede0c5" opacity="0.7" />
+          </g>
         </g>
       </g>
 
@@ -344,33 +491,34 @@
       </g>
 
       <!-- Floating paper-cut astronaut -->
-      <g class="astronaut-float" transform="translate(152, 206) rotate(-14)" filter="url(#soft-shadow)">
-        <!-- Backpack -->
-        <rect x="-24" y="-14" width="16" height="30" rx="6" fill="#cfc1a4" />
-        <!-- Left arm reaching -->
-        <path d="M-10,-12 L-34,-24 L-38,-14 L-14,0 Z" fill="#ebe0c6" />
-        <!-- Right arm -->
-        <path d="M12,-10 L30,4 L22,12 L6,-2 Z" fill="#ebe0c6" />
-        <!-- Legs -->
-        <path d="M-10,18 L-24,44 L-12,48 L0,22 Z" fill="#ebe0c6" />
-        <path d="M6,18 L18,46 L28,42 L16,16 Z" fill="#ebe0c6" />
-        <!-- Torso -->
-        <rect x="-15" y="-18" width="30" height="38" rx="11" fill="#ebe0c6" />
-        <rect x="-8" y="-8" width="16" height="14" rx="3" fill="#d9cbb0" />
-        <circle cx="-3" cy="-2" r="2.2" fill="#7c3136" />
-        <!-- Helmet -->
-        <circle cx="0" cy="-34" r="18" fill="#ebe0c6" />
-        <rect x="-12" y="-44" width="24" height="16" rx="8" fill="#131b19" />
-        <path d="M-8,-40 Q-2,-42 4,-38" stroke="#ede0c5" stroke-width="1.6" stroke-linecap="round" fill="none" opacity="0.55" />
+      <g class="parallax-astro">
+        <g class="astronaut-float" transform="translate(148, 204) rotate(-14)" filter="url(#soft-shadow)">
+          <rect x="-24" y="-14" width="16" height="30" rx="6" fill="#cfc1a4" />
+          <path d="M-10,-12 L-34,-24 L-38,-14 L-14,0 Z" fill="#ebe0c6" />
+          <path d="M12,-10 L30,4 L22,12 L6,-2 Z" fill="#ebe0c6" />
+          <path d="M-10,18 L-24,44 L-12,48 L0,22 Z" fill="#ebe0c6" />
+          <path d="M6,18 L18,46 L28,42 L16,16 Z" fill="#ebe0c6" />
+          <rect x="-15" y="-18" width="30" height="38" rx="11" fill="#ebe0c6" />
+          <rect x="-8" y="-8" width="16" height="14" rx="3" fill="#d9cbb0" />
+          <circle cx="-3" cy="-2" r="2.2" fill="#7c3136" />
+          <circle cx="0" cy="-34" r="18" fill="#ebe0c6" />
+          <rect x="-12" y="-44" width="24" height="16" rx="8" fill="#131b19" />
+          <path d="M-8,-40 Q-2,-42 4,-38" stroke="#ede0c5" stroke-width="1.6" stroke-linecap="round" fill="none" opacity="0.55" />
+        </g>
       </g>
     </svg>
 
-    <!-- Focal typography & release link -->
+    <!-- Focal typography & release CTA -->
     <section class="hero">
-      <p class="eyebrow">Native Rust PDF Viewer for Class Notes</p>
+      <div class="release-pill" id="release-pill">
+        <span class="release-dot" aria-hidden="true"></span>
+        <span id="release-meta">Latest Release · Windows x64</span>
+      </div>
+
+      <p class="eyebrow">Liquid Glass Rust PDF Viewer</p>
       <h1 class="title">fastpdf</h1>
       <p class="subtitle">
-        Scrub 200+ lecture slides in milliseconds, sketch notes with pen &amp; highlighter, and export annotated PDFs cleanly.
+        Scrub 200+ class slides instantaneously, annotate with pen &amp; highlighter over an edge-to-edge canvas, and export crisp PDFs.
       </p>
 
       <div class="pillars" aria-label="Highlights">
@@ -379,18 +527,19 @@
           <span class="pillar-lbl">WGPU + PDFium</span>
         </div>
         <div class="pillar">
-          <span class="pillar-val">0 ms</span>
-          <span class="pillar-lbl">Slide Scrub</span>
+          <span class="pillar-val">Auto-Hide</span>
+          <span class="pillar-lbl">Liquid Glass HUD</span>
         </div>
         <div class="pillar">
-          <span class="pillar-val">F11</span>
-          <span class="pillar-lbl">Borderless</span>
+          <span class="pillar-val">Vector</span>
+          <span class="pillar-lbl">PDF Export</span>
         </div>
       </div>
 
       <div class="actions">
         <a
           class="btn-release"
+          id="download-btn"
           href="https://github.com/GokulAnand14/fastpdf/releases"
           target="_blank"
           rel="noopener noreferrer"
@@ -400,7 +549,15 @@
             <polyline points="7 10 12 15 17 10"/>
             <line x1="12" y1="15" x2="12" y2="3"/>
           </svg>
-          Download Releases
+          <span id="download-label">Download Releases</span>
+        </a>
+        <a
+          class="btn-repo"
+          href="https://github.com/GokulAnand14/fastpdf/releases"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Release Notes
         </a>
         <a
           class="btn-repo"
@@ -408,10 +565,56 @@
           target="_blank"
           rel="noopener noreferrer"
         >
-          GitHub Repo
+          GitHub
         </a>
+      </div>
+
+      <div class="keys-strip" aria-label="Shortcuts">
+        <span><kbd>P</kbd> Pen</span>
+        <span><kbd>H</kbd> Highlight</span>
+        <span><kbd>G</kbd> Slide Grid</span>
+        <span><kbd>F11</kbd> Fullscreen</span>
+        <span><kbd>Ctrl+E</kbd> Export</span>
       </div>
     </section>
   </main>
+
+  <script>
+    (function () {
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (!reduced && window.matchMedia('(pointer: fine)').matches) {
+        const root = document.documentElement;
+        window.addEventListener('pointermove', (e) => {
+          const x = (e.clientX / window.innerWidth - 0.5) * 2;
+          const y = (e.clientY / window.innerHeight - 0.5) * 2;
+          root.style.setProperty('--px', x.toFixed(3));
+          root.style.setProperty('--py', y.toFixed(3));
+        }, { passive: true });
+      }
+
+      fetch('https://api.github.com/repos/GokulAnand14/fastpdf/releases/latest')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data || !data.tag_name) return;
+          const asset = Array.isArray(data.assets) ? data.assets[0] : null;
+          const meta = document.getElementById('release-meta');
+          const label = document.getElementById('download-label');
+          const btn = document.getElementById('download-btn');
+          if (asset && asset.size) {
+            const mb = (asset.size / (1024 * 1024)).toFixed(1);
+            meta.textContent = `${data.tag_name} · ${mb} MB · Windows x64`;
+          } else {
+            meta.textContent = `${data.tag_name} · Windows x64`;
+          }
+          label.textContent = `Download ${data.tag_name}`;
+          if (asset && asset.browser_download_url) {
+            btn.href = asset.browser_download_url;
+          } else if (data.html_url) {
+            btn.href = data.html_url;
+          }
+        })
+        .catch(() => {});
+    })();
+  </script>
 </body>
 </html>

@@ -3,24 +3,24 @@ use std::time::{Duration, Instant};
 
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Key, Margin, Modifiers, Order, Pos2, Rect,
-    Sense, Shape, Stroke, TextureId, Ui, Vec2, ViewportCommand, pos2, vec2,
+    Sense, Shape, Stroke, StrokeKind, TextureId, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use fastframe_file::{Access, Writer};
 use fastframe_scroll::Scrolling;
 use fastframe_ui::{
-    Button, ButtonRole, Input, Label, Look, Separator, TextRole, Tooltip, TooltipPlacement,
-    button_styles, tokens,
+    Input, Label, Look, Separator, TextRole, Tooltip, TooltipPlacement, tokens,
 };
 
 use crate::annotations::{
-    AnnotationStore, NormPoint, Stroke as InkStroke, StrokeKind, sidecar_path, smooth_points,
+    AnnotationStore, NormPoint, Stroke as InkStroke, StrokeKind as InkKind, sidecar_path,
+    smooth_points,
 };
 use crate::icons::Icon;
 use crate::pdf_engine::{
     PageMeta, PageTextureCache, PdfWorker, SearchHit, WorkerEvent, quantize_width_px,
 };
 
-const HEADER_HEIGHT: f32 = 40.0;
+const IDLE_HIDE_SECS: f32 = 2.2;
 
 const PALETTE: &[(Color32, &str)] = &[
     (Color32::from_rgb(239, 68, 68), "Red"),
@@ -82,7 +82,11 @@ pub struct FastPdfApp {
     fit_mode: bool,
     last_viewport_size: Vec2,
 
-    hud_hidden: bool,
+    hud_pinned_off: bool,
+    hud_alpha: f32,
+    last_activity: Instant,
+    last_pointer_pos: Option<Pos2>,
+    scrub_dragging: bool,
 
     tool: Tool,
     pen_color_idx: usize,
@@ -148,7 +152,11 @@ impl FastPdfApp {
             fit_mode: true,
             last_viewport_size: Vec2::ZERO,
 
-            hud_hidden: false,
+            hud_pinned_off: false,
+            hud_alpha: 1.0,
+            last_activity: Instant::now(),
+            last_pointer_pos: None,
+            scrub_dragging: false,
 
             tool: Tool::Hand,
             pen_color_idx: 0,
@@ -221,6 +229,7 @@ impl FastPdfApp {
         self.zoom = 1.0;
         self.zoom_target = 1.0;
         self.pan_offset = Vec2::ZERO;
+        self.last_activity = Instant::now();
 
         self.save_last_opened_path(&path);
         self.worker.open(self.doc_id, path);
@@ -269,6 +278,7 @@ impl FastPdfApp {
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         let next = !Self::is_fullscreen(ctx);
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(next));
+        self.last_activity = Instant::now();
         ctx.request_repaint();
     }
 
@@ -297,6 +307,73 @@ impl FastPdfApp {
             ctx.request_repaint();
         } else {
             self.zoom = target;
+        }
+    }
+
+    /// Tracks pointer movement and hover over HUD zones to drive smooth Liquid Glass fade in/out.
+    fn update_hud_visibility(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect();
+        let (hover_pos, any_down, scroll_moved, key_pressed) = ctx.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.any_down(),
+                i.smooth_scroll_delta.length_sq() > 0.5,
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { pressed: true, .. })),
+            )
+        });
+
+        let pointer_moved = match (self.last_pointer_pos, hover_pos) {
+            (Some(prev), Some(curr)) => (curr - prev).length_sq() > 1.5,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if hover_pos.is_some() {
+            self.last_pointer_pos = hover_pos;
+        }
+
+        // Only count movement/input as activity when not actively drawing on the slide.
+        if (pointer_moved || scroll_moved || key_pressed) && self.active_drawing.is_none() {
+            self.last_activity = Instant::now();
+        }
+
+        let hovering_hud_zone = hover_pos.is_some_and(|p| {
+            let in_top_band = p.y <= screen.top() + 68.0;
+            let in_bottom_band = p.y >= screen.bottom() - 74.0;
+            let hovered_on_page = screen.contains(p);
+            hovered_on_page && (in_top_band || in_bottom_band)
+        });
+
+        let hovering_canvas = hover_pos.is_some_and(|p| screen.contains(p));
+        let recently_active = self.last_activity.elapsed().as_secs_f32() < IDLE_HIDE_SECS;
+
+        let should_show = if self.hud_pinned_off {
+            false
+        } else if self.pages.is_empty() {
+            true
+        } else if self.active_drawing.is_some() {
+            false
+        } else {
+            self.scrub_dragging
+                || self.page_jump_focused
+                || self.show_search
+                || hovering_hud_zone
+                || (hovering_canvas && (recently_active || any_down))
+        };
+
+        let target = if should_show { 1.0 } else { 0.0 };
+        let diff = target - self.hud_alpha;
+        if diff.abs() > 0.01 {
+            let speed = if target > self.hud_alpha { 0.24 } else { 0.14 };
+            self.hud_alpha += diff * speed;
+            ctx.request_repaint();
+        } else {
+            self.hud_alpha = target;
+        }
+
+        if should_show && !self.pages.is_empty() && !hovering_hud_zone {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
@@ -506,8 +583,8 @@ impl FastPdfApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.show_search {
                 self.show_search = false;
-            } else if self.hud_hidden {
-                self.hud_hidden = false;
+            } else if self.hud_pinned_off {
+                self.hud_pinned_off = false;
             } else if Self::is_fullscreen(ctx) {
                 self.toggle_fullscreen(ctx);
             } else if self.view_mode == ViewMode::Grid {
@@ -517,7 +594,7 @@ impl FastPdfApp {
             }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
-            self.hud_hidden = !self.hud_hidden;
+            self.hud_pinned_off = !self.hud_pinned_off;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::T)) {
             self.toggle_theme(ctx);
@@ -575,252 +652,469 @@ impl FastPdfApp {
         }
     }
 
-    fn show_titlebar(&mut self, ui: &mut Ui) {
+    /// Seamless macOS-style top window drag strip + edge resize + floating Liquid Glass pills.
+    fn show_seamless_window_and_hud(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        if !fastframe_titlebar::visible(&ctx) {
+        let screen = ctx.content_rect();
+        let is_fs = Self::is_fullscreen(&ctx);
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
+        // Seamless invisible drag strip along the top edge (behind the floating glass pills)
+        if !is_fs {
+            let drag_rect = Rect::from_min_max(
+                screen.min,
+                pos2(screen.right(), screen.top() + 36.0),
+            );
+            fastframe_titlebar::drag(ui, drag_rect);
+            fastframe_titlebar::resize(ui);
+        }
+
+        // Crisp 1px macOS-like window rim when restored (not maximized/fullscreen)
+        if !is_fs && !maximized {
+            let rim = if self.dark_mode {
+                Color32::from_white_alpha(26)
+            } else {
+                Color32::from_black_alpha(28)
+            };
+            ui.painter().rect_stroke(
+                screen.shrink(0.5),
+                CornerRadius::ZERO,
+                Stroke::new(1.0, rim),
+                StrokeKind::Inside,
+            );
+        }
+
+        if self.hud_alpha <= 0.01 {
             return;
         }
-        let t = tokens(&ctx);
-        let footprint = fastframe_titlebar::footprint(&ctx, HEADER_HEIGHT);
+
+        let alpha = self.hud_alpha;
+        let slide_top = -8.0 * (1.0 - alpha);
+
+        // Top-left Liquid Glass capsule: macOS traffic lights + doc title + Open
+        if !is_fs {
+            self.show_mac_left_pill(&ctx, alpha, slide_top);
+        }
+
+        // Top-center Liquid Glass capsule: compact tools + Grid + Export + Fullscreen
+        if !self.pages.is_empty() {
+            self.show_center_tool_pill(&ctx, alpha, slide_top, is_fs);
+        }
+
+        // Bottom-center Liquid Glass scrubber capsule
+        if !self.pages.is_empty() {
+            self.show_liquid_scrubber_pill(&ctx, alpha);
+        }
+    }
+
+    fn show_mac_left_pill(&mut self, ctx: &egui::Context, alpha: f32, slide_y: f32) {
+        let t = tokens(ctx);
         let has_doc = !self.pages.is_empty();
 
-        egui::Panel::top("fastpdf-titlebar")
-            .exact_size(HEADER_HEIGHT)
-            .frame(
-                Frame::new()
-                    .fill(t.bars.title)
-                    .inner_margin(Margin::ZERO)
-                    .stroke(Stroke::new(1.0, t.bars.title_border)),
-            )
-            .show(ui, |ui| {
-                let header_rect = ui.max_rect();
-                fastframe_titlebar::drag(ui, header_rect);
-
-                // Left: brand mark + open button + clean document title
-                let left_rect = Rect::from_min_max(
-                    pos2(header_rect.left() + footprint.left + 12.0, header_rect.top()),
-                    pos2(
-                        (header_rect.center().x - 160.0).max(header_rect.left() + 180.0),
-                        header_rect.bottom(),
-                    ),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 4.0, t.primary.background);
-
-                        let title_text = if has_doc {
-                            self.pdf_title.as_str()
-                        } else {
-                            "fastpdf"
-                        };
-                        ui.add(
-                            Label::new(title_text)
-                                .font(TextRole::Headline)
-                                .color(t.foreground)
-                                .max_lines(1),
-                        );
-
-                        let open_btn = ui.add(
-                            Button::icon_only(Icon::Open.image(t.muted_foreground, 14.0))
-                                .style(&button_styles::Ghost)
-                                .small(),
-                        );
-                        if open_btn.clicked() {
-                            self.pick_and_open_pdf();
-                        }
-                        Tooltip::new("Open PDF")
-                            .shortcut("Ctrl+O")
-                            .placement(TooltipPlacement::Bottom)
-                            .show(open_btn);
-                    });
-                });
-
-                // Center: sleek compact tool capsule inside the header
-                if has_doc {
-                    egui::Area::new(egui::Id::unique("fastpdf-header-tools"))
-                        .order(Order::Foreground)
-                        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 5.0))
-                        .show(&ctx, |ui| {
-                            self.show_compact_tool_strip(ui, false);
-                        });
-                }
-            });
-
-        let style = fastframe_titlebar::Style {
-            icon: t.muted_foreground,
-            button: t.secondary.background,
-            header_height: HEADER_HEIGHT,
-        };
-        fastframe_titlebar::controls(ui, &style, &fastframe_titlebar::Labels::default());
-        fastframe_titlebar::resize(ui);
-    }
-
-    fn show_fullscreen_hud(&mut self, ctx: &egui::Context) {
-        if !Self::is_fullscreen(ctx) || self.hud_hidden || self.pages.is_empty() {
-            return;
-        }
-        let t = tokens(ctx);
-        egui::Area::new(egui::Id::unique("fastpdf-fs-pill"))
+        egui::Area::new(egui::Id::unique("fastpdf-mac-left-pill"))
             .order(Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 10.0))
+            .anchor(egui::Align2::LEFT_TOP, vec2(14.0, 12.0 + slide_y))
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(t.popover.gamma_multiply(0.92))
-                    .corner_radius(CornerRadius::same(99))
-                    .stroke(Stroke::new(1.0, t.border))
-                    .inner_margin(Margin::symmetric(8, 4))
+                let glass_idx = ui.painter().add(Shape::Noop);
+                let inner_resp = Frame::new()
+                    .inner_margin(Margin::symmetric(12, 7))
                     .show(ui, |ui| {
-                        self.show_compact_tool_strip(ui, true);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+
+                            // macOS-style traffic lights (Close, Minimize, Fullscreen/Zoom)
+                            let (lights_rect, lights_resp) =
+                                ui.allocate_exact_size(vec2(54.0, 16.0), Sense::hover());
+                            let group_hovered = lights_resp.hovered();
+
+                            let dots = [
+                                (
+                                    pos2(lights_rect.left() + 7.0, lights_rect.center().y),
+                                    Color32::from_rgb(255, 95, 87),
+                                    "Close",
+                                    0u8,
+                                ),
+                                (
+                                    pos2(lights_rect.left() + 26.0, lights_rect.center().y),
+                                    Color32::from_rgb(254, 188, 46),
+                                    "Minimize",
+                                    1u8,
+                                ),
+                                (
+                                    pos2(lights_rect.left() + 45.0, lights_rect.center().y),
+                                    Color32::from_rgb(40, 200, 64),
+                                    "Fullscreen",
+                                    2u8,
+                                ),
+                            ];
+
+                            for (center, fill, label, kind) in dots {
+                                let dot_rect = Rect::from_center_size(center, vec2(14.0, 14.0));
+                                let resp = ui.interact(
+                                    dot_rect,
+                                    egui::Id::unique(("mac-light", kind)),
+                                    Sense::click(),
+                                );
+                                let show_glyph = group_hovered || resp.hovered();
+
+                                let col = fill.gamma_multiply(alpha);
+                                ui.painter().circle_filled(center, 6.0, col);
+                                ui.painter().circle_stroke(
+                                    center,
+                                    6.0,
+                                    Stroke::new(
+                                        0.8,
+                                        Color32::from_black_alpha((60.0 * alpha) as u8),
+                                    ),
+                                );
+
+                                if show_glyph {
+                                    let glyph_col = Color32::from_rgba_unmultiplied(
+                                        28,
+                                        16,
+                                        16,
+                                        (210.0 * alpha) as u8,
+                                    );
+                                    let s = Stroke::new(1.3, glyph_col);
+                                    match kind {
+                                        0 => {
+                                            ui.painter().line_segment(
+                                                [center - vec2(2.4, 2.4), center + vec2(2.4, 2.4)],
+                                                s,
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    center + vec2(-2.4, 2.4),
+                                                    center + vec2(2.4, -2.4),
+                                                ],
+                                                s,
+                                            );
+                                        }
+                                        1 => {
+                                            ui.painter().line_segment(
+                                                [center - vec2(2.8, 0.0), center + vec2(2.8, 0.0)],
+                                                s,
+                                            );
+                                        }
+                                        _ => {
+                                            ui.painter().line_segment(
+                                                [center - vec2(2.2, 2.2), center + vec2(2.2, 2.2)],
+                                                s,
+                                            );
+                                            ui.painter().line_segment(
+                                                [center - vec2(2.2, 0.0), center - vec2(2.2, 2.2)],
+                                                s,
+                                            );
+                                            ui.painter().line_segment(
+                                                [center + vec2(0.0, 2.2), center + vec2(2.2, 2.2)],
+                                                s,
+                                            );
+                                        }
+                                    }
+                                }
+
+                                if resp.clicked() {
+                                    match kind {
+                                        0 => ctx.send_viewport_cmd(ViewportCommand::Close),
+                                        1 => {
+                                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                                        }
+                                        _ => {
+                                            if ui.input(|i| i.modifiers.alt) {
+                                                let max = ctx.input(|i| {
+                                                    i.viewport().maximized.unwrap_or(false)
+                                                });
+                                                ctx.send_viewport_cmd(ViewportCommand::Maximized(
+                                                    !max,
+                                                ));
+                                            } else {
+                                                self.toggle_fullscreen(ctx);
+                                            }
+                                        }
+                                    }
+                                }
+                                Tooltip::new(label)
+                                    .placement(TooltipPlacement::Bottom)
+                                    .show(resp);
+                            }
+
+                            // Subtle glass divider
+                            let (div_rect, _) =
+                                ui.allocate_exact_size(vec2(1.0, 14.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [div_rect.center_top(), div_rect.center_bottom()],
+                                Stroke::new(
+                                    1.0,
+                                    t.foreground.gamma_multiply(0.16 * alpha),
+                                ),
+                            );
+
+                            let title_text = if has_doc {
+                                trim_title(&self.pdf_title, 26)
+                            } else {
+                                "fastpdf".to_owned()
+                            };
+                            ui.add(
+                                Label::new(title_text)
+                                    .font(TextRole::Headline)
+                                    .color(t.foreground.gamma_multiply(alpha))
+                                    .max_lines(1),
+                            );
+
+                            if self.glass_icon_button(
+                                ui,
+                                Icon::Open,
+                                false,
+                                t.foreground.gamma_multiply(0.85 * alpha),
+                                alpha,
+                                "Open PDF",
+                                Some("Ctrl+O"),
+                            ) {
+                                self.pick_and_open_pdf();
+                            }
+                        });
                     });
+
+                let pill_rect = inner_resp.response.rect;
+                paint_liquid_glass_at(
+                    ui,
+                    glass_idx,
+                    pill_rect,
+                    CornerRadius::same(99),
+                    alpha,
+                    self.dark_mode,
+                );
             });
     }
 
-    fn show_compact_tool_strip(&mut self, ui: &mut Ui, show_open: bool) {
-        let ctx = ui.ctx().clone();
-        let t = tokens(&ctx);
-        let fg = t.foreground;
-        let muted = t.muted_foreground;
-        let is_fs = Self::is_fullscreen(&ctx);
+    fn show_center_tool_pill(
+        &mut self,
+        ctx: &egui::Context,
+        alpha: f32,
+        slide_y: f32,
+        is_fs: bool,
+    ) {
+        let t = tokens(ctx);
+        let fg = t.foreground.gamma_multiply(alpha);
+        let muted = t.muted_foreground.gamma_multiply(alpha);
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+        egui::Area::new(egui::Id::unique("fastpdf-glass-tools"))
+            .order(Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 12.0 + slide_y))
+            .show(ctx, |ui| {
+                let glass_idx = ui.painter().add(Shape::Noop);
+                let inner_resp = Frame::new()
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
 
-            if show_open {
-                let open_btn = ui.add(
-                    Button::icon_only(Icon::Open.image(fg, 15.0))
-                        .style(&button_styles::Ghost)
-                        .small(),
+                            if is_fs {
+                                if self.glass_icon_button(
+                                    ui,
+                                    Icon::Open,
+                                    false,
+                                    fg,
+                                    alpha,
+                                    "Open PDF",
+                                    Some("Ctrl+O"),
+                                ) {
+                                    self.pick_and_open_pdf();
+                                }
+                                ui.add(Separator::vertical().length(14.0));
+                            }
+
+                            if self.glass_icon_button(
+                                ui,
+                                Icon::Hand,
+                                self.tool == Tool::Hand,
+                                fg,
+                                alpha,
+                                "Pan",
+                                Some("V"),
+                            ) {
+                                self.tool = Tool::Hand;
+                            }
+                            if self.glass_icon_button(
+                                ui,
+                                Icon::Pen,
+                                self.tool == Tool::Pen,
+                                fg,
+                                alpha,
+                                "Pen",
+                                Some("P"),
+                            ) {
+                                self.tool = Tool::Pen;
+                            }
+                            if self.glass_icon_button(
+                                ui,
+                                Icon::Highlighter,
+                                self.tool == Tool::Highlighter,
+                                fg,
+                                alpha,
+                                "Highlight",
+                                Some("H"),
+                            ) {
+                                self.tool = Tool::Highlighter;
+                            }
+                            if self.glass_icon_button(
+                                ui,
+                                Icon::Eraser,
+                                self.tool == Tool::Eraser,
+                                fg,
+                                alpha,
+                                "Eraser",
+                                Some("E"),
+                            ) {
+                                self.tool = Tool::Eraser;
+                            }
+
+                            if matches!(self.tool, Tool::Pen | Tool::Highlighter) {
+                                ui.add_space(4.0);
+                                self.show_color_swatches(ui, alpha);
+                            }
+
+                            if self.annotations.can_undo() {
+                                ui.add_space(2.0);
+                                ui.add(Separator::vertical().length(14.0));
+                                ui.add_space(2.0);
+                                if self.glass_icon_button(
+                                    ui,
+                                    Icon::Undo,
+                                    false,
+                                    fg,
+                                    alpha,
+                                    "Undo",
+                                    Some("Ctrl+Z"),
+                                ) && let Some(p) = self.annotations.undo()
+                                {
+                                    self.last_edit_at = Some(Instant::now());
+                                    self.go_to_page(p);
+                                }
+                            }
+
+                            ui.add_space(2.0);
+                            ui.add(Separator::vertical().length(14.0));
+                            ui.add_space(2.0);
+
+                            let grid_active = self.view_mode == ViewMode::Grid;
+                            if self.glass_icon_button(
+                                ui,
+                                Icon::Grid,
+                                grid_active,
+                                fg,
+                                alpha,
+                                "All slides",
+                                Some("G"),
+                            ) {
+                                self.view_mode = if grid_active {
+                                    ViewMode::Single
+                                } else {
+                                    ViewMode::Grid
+                                };
+                            }
+
+                            let exp_tint = if self.annotations.total_stroke_count() > 0 {
+                                fg
+                            } else {
+                                muted
+                            };
+                            if self.glass_icon_button(
+                                ui,
+                                Icon::Export,
+                                false,
+                                exp_tint,
+                                alpha,
+                                "Export PDF",
+                                Some("Ctrl+E"),
+                            ) {
+                                self.export_pdf();
+                            }
+
+                            let fs_icon = if is_fs {
+                                Icon::ExitFullscreen
+                            } else {
+                                Icon::Fullscreen
+                            };
+                            if self.glass_icon_button(
+                                ui,
+                                fs_icon,
+                                is_fs,
+                                fg,
+                                alpha,
+                                if is_fs {
+                                    "Exit fullscreen"
+                                } else {
+                                    "Fullscreen"
+                                },
+                                Some("F11"),
+                            ) {
+                                self.toggle_fullscreen(ctx);
+                            }
+                        });
+                    });
+
+                paint_liquid_glass_at(
+                    ui,
+                    glass_idx,
+                    inner_resp.response.rect,
+                    CornerRadius::same(99),
+                    alpha,
+                    self.dark_mode,
                 );
-                if open_btn.clicked() {
-                    self.pick_and_open_pdf();
-                }
-                Tooltip::new("Open PDF")
-                    .shortcut("Ctrl+O")
-                    .placement(TooltipPlacement::Bottom)
-                    .show(open_btn);
-                ui.add(Separator::vertical().length(14.0));
-            }
-
-            self.tool_button(ui, Tool::Hand, Icon::Hand, "Pan", "V");
-            self.tool_button(ui, Tool::Pen, Icon::Pen, "Pen", "P");
-            self.tool_button(ui, Tool::Highlighter, Icon::Highlighter, "Highlight", "H");
-            self.tool_button(ui, Tool::Eraser, Icon::Eraser, "Eraser", "E");
-
-            if matches!(self.tool, Tool::Pen | Tool::Highlighter) {
-                ui.add_space(4.0);
-                self.show_color_swatches(ui);
-            }
-
-            if self.annotations.can_undo() {
-                ui.add(Separator::vertical().length(14.0));
-                let undo_btn = ui.add(
-                    Button::icon_only(Icon::Undo.image(fg, 14.0))
-                        .style(&button_styles::Ghost)
-                        .small(),
-                );
-                if undo_btn.clicked()
-                    && let Some(p) = self.annotations.undo()
-                {
-                    self.last_edit_at = Some(Instant::now());
-                    self.go_to_page(p);
-                }
-                Tooltip::new("Undo")
-                    .shortcut("Ctrl+Z")
-                    .placement(TooltipPlacement::Bottom)
-                    .show(undo_btn);
-            }
-
-            ui.add(Separator::vertical().length(14.0));
-
-            let grid_active = self.view_mode == ViewMode::Grid;
-            let grid_btn = ui.add(if grid_active {
-                Button::icon_only(Icon::Grid.image(t.primary.foreground, 14.0))
-                    .role(ButtonRole::Primary)
-                    .small()
-            } else {
-                Button::icon_only(Icon::Grid.image(fg, 14.0))
-                    .style(&button_styles::Ghost)
-                    .small()
             });
-            if grid_btn.clicked() {
-                self.view_mode = if grid_active {
-                    ViewMode::Single
-                } else {
-                    ViewMode::Grid
-                };
-            }
-            Tooltip::new("All slides")
-                .shortcut("G")
-                .placement(TooltipPlacement::Bottom)
-                .show(grid_btn);
-
-            let export_btn = ui.add(
-                Button::icon_only(
-                    Icon::Export.image(
-                        if self.annotations.total_stroke_count() > 0 {
-                            fg
-                        } else {
-                            muted
-                        },
-                        14.0,
-                    ),
-                )
-                .style(&button_styles::Ghost)
-                .small(),
-            );
-            if export_btn.clicked() {
-                self.export_pdf();
-            }
-            Tooltip::new("Export PDF")
-                .shortcut("Ctrl+E")
-                .placement(TooltipPlacement::Bottom)
-                .show(export_btn);
-
-            let fs_icon = if is_fs {
-                Icon::ExitFullscreen
-            } else {
-                Icon::Fullscreen
-            };
-            let fs_btn = ui.add(
-                Button::icon_only(fs_icon.image(if is_fs { t.primary.background } else { fg }, 14.0))
-                    .style(&button_styles::Ghost)
-                    .small(),
-            );
-            if fs_btn.clicked() {
-                self.toggle_fullscreen(&ctx);
-            }
-            Tooltip::new(if is_fs { "Exit fullscreen" } else { "Fullscreen" })
-                .shortcut("F11")
-                .placement(TooltipPlacement::Bottom)
-                .show(fs_btn);
-        });
     }
 
-    fn tool_button(&mut self, ui: &mut Ui, tool: Tool, icon: Icon, label: &str, shortcut: &str) {
-        let t = tokens(ui.ctx());
-        let active = self.tool == tool;
-        let tint = if active {
-            t.primary.foreground
-        } else {
-            t.foreground
-        };
-        let mut btn = Button::icon_only(icon.image(tint, 14.0)).small();
+    #[allow(clippy::too_many_arguments)]
+    fn glass_icon_button(
+        &self,
+        ui: &mut Ui,
+        icon: Icon,
+        active: bool,
+        tint: Color32,
+        alpha: f32,
+        tooltip: &str,
+        shortcut: Option<&str>,
+    ) -> bool {
+        let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
+        let hovered = resp.hovered();
+
         if active {
-            btn = btn.role(ButtonRole::Primary);
+            let fill = if self.dark_mode {
+                Color32::from_white_alpha((44.0 * alpha) as u8)
+            } else {
+                Color32::from_black_alpha((26.0 * alpha) as u8)
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(99), fill);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(99),
+                Stroke::new(0.8, Color32::from_white_alpha((75.0 * alpha) as u8)),
+                StrokeKind::Inside,
+            );
+        } else if hovered {
+            let fill = if self.dark_mode {
+                Color32::from_white_alpha((22.0 * alpha) as u8)
+            } else {
+                Color32::from_black_alpha((14.0 * alpha) as u8)
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(99), fill);
+        }
+
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(14.0, 14.0));
+        let icon_tint = if active {
+            Color32::from_rgba_unmultiplied(255, 255, 255, (245.0 * alpha) as u8)
         } else {
-            btn = btn.style(&button_styles::Ghost);
+            tint
+        };
+        icon.image(icon_tint, 14.0).paint_at(ui, icon_rect);
+
+        let mut tip = Tooltip::new(tooltip).placement(TooltipPlacement::Bottom);
+        if let Some(sc) = shortcut {
+            tip = tip.shortcut(sc);
         }
-        let resp = ui.add(btn);
-        if resp.clicked() {
-            self.tool = tool;
-        }
-        Tooltip::new(label)
-            .shortcut(shortcut)
-            .placement(TooltipPlacement::Bottom)
-            .show(resp);
+        tip.show(resp.clone());
+        resp.clicked()
     }
 
     fn active_color_idx(&self) -> usize {
@@ -837,7 +1131,7 @@ impl FastPdfApp {
         }
     }
 
-    fn show_color_swatches(&mut self, ui: &mut Ui) {
+    fn show_color_swatches(&mut self, ui: &mut Ui, alpha: f32) {
         let t = tokens(ui.ctx());
         let active_idx = self.active_color_idx();
         for (idx, &(color, name)) in PALETTE.iter().enumerate() {
@@ -850,16 +1144,17 @@ impl FastPdfApp {
                     center,
                     7.5,
                     Stroke::new(
-                        1.5,
+                        1.4,
                         if selected {
-                            t.foreground
+                            t.foreground.gamma_multiply(alpha)
                         } else {
-                            t.muted_foreground
+                            t.muted_foreground.gamma_multiply(alpha)
                         },
                     ),
                 );
             }
-            ui.painter().circle_filled(center, radius, color);
+            ui.painter()
+                .circle_filled(center, radius, color.gamma_multiply(alpha));
             if resp.clicked() {
                 self.set_active_color_idx(idx);
             }
@@ -869,43 +1164,44 @@ impl FastPdfApp {
         }
     }
 
-    fn show_bottom_scrubber_pill(&mut self, ctx: &egui::Context) {
-        if self.hud_hidden || self.pages.is_empty() {
-            return;
-        }
+    fn show_liquid_scrubber_pill(&mut self, ctx: &egui::Context, alpha: f32) {
         let t = tokens(ctx);
         let page_count = self.pages.len();
         let screen = ctx.content_rect();
-        let pill_w = (screen.width() * 0.58).clamp(300.0, 720.0);
+        let pill_w = (screen.width() * 0.52).clamp(300.0, 680.0);
+        let slide_y = 10.0 * (1.0 - alpha);
         let mut jump_to = None;
 
         egui::Area::new(egui::Id::unique("fastpdf-scrubber-pill"))
             .order(Order::Foreground)
-            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -10.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -14.0 + slide_y))
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(t.popover.gamma_multiply(0.92))
-                    .corner_radius(CornerRadius::same(99))
-                    .stroke(Stroke::new(1.0, t.border))
-                    .inner_margin(Margin::symmetric(14, 5))
+                let glass_idx = ui.painter().add(Shape::Noop);
+                let inner_resp = Frame::new()
+                    .inner_margin(Margin::symmetric(16, 6))
                     .show(ui, |ui| {
                         ui.set_width(pill_w);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.spacing_mut().item_spacing.x = 10.0;
 
-                            let track_w = (pill_w - 110.0).max(140.0);
+                            let track_w = (pill_w - 114.0).max(140.0);
                             let (track_hit_rect, resp) =
-                                ui.allocate_exact_size(vec2(track_w, 20.0), Sense::click_and_drag());
+                                ui.allocate_exact_size(vec2(track_w, 22.0), Sense::click_and_drag());
+                            self.scrub_dragging = resp.dragged();
+
                             let bar_rect = Rect::from_center_size(
                                 track_hit_rect.center(),
-                                vec2((track_w - 8.0).max(40.0), 5.0),
+                                vec2((track_w - 10.0).max(40.0), 5.5),
                             );
 
-                            ui.painter().rect_filled(
-                                bar_rect,
-                                CornerRadius::same(3),
-                                t.controls.slider_bar,
-                            );
+                            // Frosted glass track groove
+                            let track_fill = if self.dark_mode {
+                                Color32::from_white_alpha((32.0 * alpha) as u8)
+                            } else {
+                                Color32::from_black_alpha((26.0 * alpha) as u8)
+                            };
+                            ui.painter()
+                                .rect_filled(bar_rect, CornerRadius::same(99), track_fill);
 
                             let frac = if page_count <= 1 {
                                 0.0
@@ -918,10 +1214,11 @@ impl FastPdfApp {
                             );
                             ui.painter().rect_filled(
                                 fill_rect,
-                                CornerRadius::same(3),
-                                t.primary.background,
+                                CornerRadius::same(99),
+                                t.primary.background.gamma_multiply(0.9 * alpha),
                             );
 
+                            // Annotated page markers along track
                             if page_count > 1 {
                                 for &annotated_page in self.annotations.doc.pages.keys() {
                                     if self.annotations.has_annotations(annotated_page) {
@@ -933,31 +1230,49 @@ impl FastPdfApp {
                                                 pos2(tx, bar_rect.top() - 2.5),
                                                 pos2(tx, bar_rect.bottom() + 2.5),
                                             ],
-                                            Stroke::new(2.0, Color32::from_rgb(245, 158, 11)),
+                                            Stroke::new(
+                                                2.0,
+                                                Color32::from_rgb(245, 158, 11).gamma_multiply(alpha),
+                                            ),
                                         );
                                     }
                                 }
                             }
 
+                            // Liquid Glass droplet thumb
                             let thumb_x = bar_rect.left() + bar_rect.width() * frac;
+                            let thumb_center = pos2(thumb_x, bar_rect.center().y);
                             let hovered_or_dragged = resp.hovered() || resp.dragged();
                             if hovered_or_dragged {
                                 ui.painter().circle_filled(
-                                    pos2(thumb_x, bar_rect.center().y),
-                                    11.0,
-                                    t.primary.background.gamma_multiply(0.22),
+                                    thumb_center,
+                                    13.0,
+                                    t.primary.background.gamma_multiply(0.24 * alpha),
                                 );
                             }
-                            let thumb_r = if hovered_or_dragged { 6.5 } else { 5.0 };
+                            let thumb_r = if hovered_or_dragged { 7.5 } else { 6.0 };
                             ui.painter().circle_filled(
-                                pos2(thumb_x, bar_rect.center().y),
+                                thumb_center + vec2(0.0, 1.0),
+                                thumb_r + 0.5,
+                                Color32::from_black_alpha((70.0 * alpha) as u8),
+                            );
+                            ui.painter().circle_filled(
+                                thumb_center,
                                 thumb_r,
-                                t.primary.foreground,
+                                Color32::from_rgba_unmultiplied(
+                                    250,
+                                    252,
+                                    255,
+                                    (235.0 * alpha) as u8,
+                                ),
                             );
                             ui.painter().circle_stroke(
-                                pos2(thumb_x, bar_rect.center().y),
+                                thumb_center,
                                 thumb_r,
-                                Stroke::new(1.8, t.primary.background),
+                                Stroke::new(
+                                    1.2,
+                                    Color32::from_white_alpha((180.0 * alpha) as u8),
+                                ),
                             );
 
                             if let Some(pointer_pos) = resp.interact_pointer_pos() {
@@ -984,6 +1299,7 @@ impl FastPdfApp {
                                     preview_page,
                                     hover_pos.x,
                                     track_hit_rect.top(),
+                                    alpha,
                                 );
                             }
 
@@ -991,7 +1307,7 @@ impl FastPdfApp {
                                 ui.add(
                                     Label::new(format!("/ {page_count}"))
                                         .font(TextRole::Caption)
-                                        .color(t.muted_foreground),
+                                        .color(t.muted_foreground.gamma_multiply(alpha)),
                                 );
                                 let input_resp = Input::new(&mut self.page_jump_buf)
                                     .width(44.0)
@@ -1010,6 +1326,15 @@ impl FastPdfApp {
                             });
                         });
                     });
+
+                paint_liquid_glass_at(
+                    ui,
+                    glass_idx,
+                    inner_resp.response.rect,
+                    CornerRadius::same(99),
+                    alpha,
+                    self.dark_mode,
+                );
             });
 
         if let Some(p) = jump_to {
@@ -1023,15 +1348,16 @@ impl FastPdfApp {
         preview_page: usize,
         cursor_x: f32,
         bar_top: f32,
+        alpha: f32,
     ) {
         let meta = self.pages[preview_page];
         let preview_w = 224.0;
         let preview_h = (preview_w * meta.aspect()).clamp(90.0, 260.0);
-        let card_size = vec2(preview_w + 12.0, preview_h + 28.0);
+        let card_size = vec2(preview_w + 16.0, preview_h + 34.0);
         let screen = ctx.content_rect();
         let x = (cursor_x - card_size.x * 0.5)
             .clamp(screen.left() + 8.0, screen.right() - card_size.x - 8.0);
-        let y = (bar_top - card_size.y - 12.0).max(screen.top() + 8.0);
+        let y = (bar_top - card_size.y - 16.0).max(screen.top() + 8.0);
 
         self.cache.ensure_thumb(&self.worker, self.doc_id, preview_page);
         let t = tokens(ctx);
@@ -1041,42 +1367,52 @@ impl FastPdfApp {
             .fixed_pos(pos2(x, y))
             .interactable(false)
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(t.popover)
-                    .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::new(1.0, t.border))
-                    .inner_margin(Margin::same(6))
-                    .show(ui, |ui| {
-                        let img_rect = ui
-                            .allocate_exact_size(vec2(preview_w, preview_h), Sense::hover())
-                            .0;
-                        if let Some(tex) = self.cache.thumbnail(preview_page) {
-                            paint_texture_fit(
-                                ui.painter(),
-                                tex.id(),
-                                img_rect,
-                                CornerRadius::same(5),
-                            );
-                        } else {
-                            ui.painter()
-                                .rect_filled(img_rect, CornerRadius::same(5), t.muted);
-                        }
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                let glass_idx = ui.painter().add(Shape::Noop);
+                let inner_resp = Frame::new().inner_margin(Margin::same(8)).show(ui, |ui| {
+                    let img_rect = ui
+                        .allocate_exact_size(vec2(preview_w, preview_h), Sense::hover())
+                        .0;
+                    if let Some(tex) = self.cache.thumbnail(preview_page) {
+                        paint_texture_fit(
+                            ui.painter(),
+                            tex.id(),
+                            img_rect,
+                            CornerRadius::same(7),
+                        );
+                    } else {
+                        ui.painter().rect_filled(
+                            img_rect,
+                            CornerRadius::same(7),
+                            t.muted.gamma_multiply(alpha),
+                        );
+                    }
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            Label::new(format!("Slide {}", preview_page + 1))
+                                .font(TextRole::Headline)
+                                .color(t.foreground.gamma_multiply(alpha)),
+                        );
+                        if self.annotations.has_annotations(preview_page) {
                             ui.add(
-                                Label::new(format!("Slide {}", preview_page + 1))
-                                    .font(TextRole::Headline)
-                                    .color(t.foreground),
+                                Label::new("• Annotated")
+                                    .font(TextRole::Caption)
+                                    .color(
+                                        Color32::from_rgb(245, 158, 11).gamma_multiply(alpha),
+                                    ),
                             );
-                            if self.annotations.has_annotations(preview_page) {
-                                ui.add(
-                                    Label::new("• Annotated")
-                                        .font(TextRole::Caption)
-                                        .color(Color32::from_rgb(245, 158, 11)),
-                                );
-                            }
-                        });
+                        }
                     });
+                });
+
+                paint_liquid_glass_at(
+                    ui,
+                    glass_idx,
+                    inner_resp.response.rect,
+                    CornerRadius::same(14),
+                    alpha,
+                    self.dark_mode,
+                );
             });
     }
 
@@ -1086,11 +1422,6 @@ impl FastPdfApp {
         }
         let t = tokens(ctx);
         let screen = ctx.content_rect();
-        let top_y = if fastframe_titlebar::visible(ctx) {
-            HEADER_HEIGHT + 10.0
-        } else {
-            12.0
-        };
         let mut jump_to = None;
         let mut close_search = false;
 
@@ -1098,109 +1429,117 @@ impl FastPdfApp {
             .order(Order::Foreground)
             .fixed_pos(pos2(
                 (screen.right() - 336.0).max(screen.left() + 12.0),
-                top_y,
+                14.0,
             ))
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(t.popover)
-                    .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::new(1.0, t.border))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(316.0);
-                        ui.horizontal(|ui| {
-                            let input_resp = Input::search(&mut self.search_query)
-                                .placeholder("Find in slides...")
-                                .width(210.0)
-                                .small()
-                                .show(ui);
-                            if self.focus_search_next {
-                                input_resp.response.request_focus();
-                                self.focus_search_next = false;
-                            }
-                            if self.search_query != self.last_searched_query {
-                                self.last_searched_query = self.search_query.clone();
-                                self.worker.search(self.doc_id, self.search_query.clone());
-                            }
-                            if input_resp.submitted && !self.search_hits.is_empty() {
-                                self.active_hit_idx =
-                                    (self.active_hit_idx + 1) % self.search_hits.len();
-                                jump_to = Some(self.search_hits[self.active_hit_idx].page);
-                            }
-
-                            if !self.search_hits.is_empty() {
-                                ui.add(
-                                    Label::new(format!(
-                                        "{}/{}",
-                                        self.active_hit_idx + 1,
-                                        self.search_hits.len()
-                                    ))
-                                    .font(TextRole::Caption)
-                                    .color(t.muted_foreground),
-                                );
-                            }
-
-                            let close_btn = ui.add(
-                                Button::icon_only(Icon::Close.image(t.muted_foreground, 14.0))
-                                    .style(&button_styles::Ghost)
-                                    .small(),
-                            );
-                            if close_btn.clicked() {
-                                close_search = true;
-                            }
-                        });
+                let glass_idx = ui.painter().add(Shape::Noop);
+                let inner_resp = Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
+                    ui.set_width(316.0);
+                    ui.horizontal(|ui| {
+                        let input_resp = Input::search(&mut self.search_query)
+                            .placeholder("Find in slides...")
+                            .width(210.0)
+                            .small()
+                            .show(ui);
+                        if self.focus_search_next {
+                            input_resp.response.request_focus();
+                            self.focus_search_next = false;
+                        }
+                        if self.search_query != self.last_searched_query {
+                            self.last_searched_query = self.search_query.clone();
+                            self.worker.search(self.doc_id, self.search_query.clone());
+                        }
+                        if input_resp.submitted && !self.search_hits.is_empty() {
+                            self.active_hit_idx =
+                                (self.active_hit_idx + 1) % self.search_hits.len();
+                            jump_to = Some(self.search_hits[self.active_hit_idx].page);
+                        }
 
                         if !self.search_hits.is_empty() {
-                            ui.add_space(6.0);
-                            egui::ScrollArea::vertical()
-                                .max_height(220.0)
-                                .show(ui, |ui| {
-                                    for (idx, hit) in self.search_hits.iter().enumerate() {
-                                        let active = idx == self.active_hit_idx;
-                                        let (row_rect, resp) = ui.allocate_exact_size(
-                                            vec2(ui.available_width(), 38.0),
-                                            Sense::click(),
-                                        );
-                                        if active || resp.hovered() {
-                                            ui.painter().rect_filled(
-                                                row_rect,
-                                                CornerRadius::same(5),
-                                                if active {
-                                                    t.secondary.background
-                                                } else {
-                                                    t.muted
-                                                },
-                                            );
-                                        }
-                                        ui.painter().text(
-                                            pos2(row_rect.left() + 6.0, row_rect.top() + 4.0),
-                                            egui::Align2::LEFT_TOP,
-                                            format!("Slide {} ({}x)", hit.page + 1, hit.count),
-                                            egui::FontId::proportional(11.5),
-                                            t.primary.background,
-                                        );
-                                        ui.painter().text(
-                                            pos2(row_rect.left() + 6.0, row_rect.top() + 19.0),
-                                            egui::Align2::LEFT_TOP,
-                                            &hit.snippet,
-                                            egui::FontId::proportional(11.0),
-                                            t.muted_foreground,
-                                        );
-                                        if resp.clicked() {
-                                            self.active_hit_idx = idx;
-                                            jump_to = Some(hit.page);
-                                        }
-                                    }
-                                });
-                        } else if !self.search_query.trim().is_empty() {
-                            ui.add_space(4.0);
                             ui.add(
-                                Label::new("No matches")
-                                    .font(TextRole::Caption)
-                                    .color(t.muted_foreground),
+                                Label::new(format!(
+                                    "{}/{}",
+                                    self.active_hit_idx + 1,
+                                    self.search_hits.len()
+                                ))
+                                .font(TextRole::Caption)
+                                .color(t.muted_foreground),
                             );
                         }
+
+                        if self.glass_icon_button(
+                            ui,
+                            Icon::Close,
+                            false,
+                            t.muted_foreground,
+                            1.0,
+                            "Close search",
+                            Some("Esc"),
+                        ) {
+                            close_search = true;
+                        }
                     });
+
+                    if !self.search_hits.is_empty() {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for (idx, hit) in self.search_hits.iter().enumerate() {
+                                    let active = idx == self.active_hit_idx;
+                                    let (row_rect, resp) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 38.0),
+                                        Sense::click(),
+                                    );
+                                    if active || resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            CornerRadius::same(6),
+                                            if active {
+                                                t.secondary.background
+                                            } else {
+                                                t.muted
+                                            },
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        pos2(row_rect.left() + 6.0, row_rect.top() + 4.0),
+                                        egui::Align2::LEFT_TOP,
+                                        format!("Slide {} ({}x)", hit.page + 1, hit.count),
+                                        egui::FontId::proportional(11.5),
+                                        t.primary.background,
+                                    );
+                                    ui.painter().text(
+                                        pos2(row_rect.left() + 6.0, row_rect.top() + 19.0),
+                                        egui::Align2::LEFT_TOP,
+                                        &hit.snippet,
+                                        egui::FontId::proportional(11.0),
+                                        t.muted_foreground,
+                                    );
+                                    if resp.clicked() {
+                                        self.active_hit_idx = idx;
+                                        jump_to = Some(hit.page);
+                                    }
+                                }
+                            });
+                    } else if !self.search_query.trim().is_empty() {
+                        ui.add_space(4.0);
+                        ui.add(
+                            Label::new("No matches")
+                                .font(TextRole::Caption)
+                                .color(t.muted_foreground),
+                        );
+                    }
+                });
+
+                paint_liquid_glass_at(
+                    ui,
+                    glass_idx,
+                    inner_resp.response.rect,
+                    CornerRadius::same(14),
+                    1.0,
+                    self.dark_mode,
+                );
             });
 
         if close_search {
@@ -1222,29 +1561,32 @@ impl FastPdfApp {
         let t = tokens(ctx);
         egui::Area::new(egui::Id::unique("fastpdf-toast"))
             .order(Order::Tooltip)
-            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -54.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -58.0))
             .interactable(false)
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(if toast.is_error {
-                        t.danger.background
-                    } else {
-                        t.popover
-                    })
-                    .corner_radius(CornerRadius::same(8))
-                    .stroke(Stroke::new(1.0, t.border))
-                    .inner_margin(Margin::symmetric(12, 7))
+                let glass_idx = ui.painter().add(Shape::Noop);
+                let inner_resp = Frame::new()
+                    .inner_margin(Margin::symmetric(14, 7))
                     .show(ui, |ui| {
                         ui.add(
                             Label::new(&toast.text)
                                 .font(TextRole::Caption)
                                 .color(if toast.is_error {
-                                    t.danger.foreground
+                                    t.danger.background
                                 } else {
                                     t.foreground
                                 }),
                         );
                     });
+
+                paint_liquid_glass_at(
+                    ui,
+                    glass_idx,
+                    inner_resp.response.rect,
+                    CornerRadius::same(99),
+                    1.0,
+                    self.dark_mode,
+                );
             });
     }
 
@@ -1285,9 +1627,9 @@ impl FastPdfApp {
         ui.centered_and_justified(|ui| {
             Frame::new()
                 .fill(t.popover)
-                .corner_radius(CornerRadius::same(10))
+                .corner_radius(CornerRadius::same(12))
                 .stroke(Stroke::new(1.0, t.danger.background))
-                .inner_margin(Margin::same(20))
+                .inner_margin(Margin::same(22))
                 .show(ui, |ui| {
                     ui.set_max_width(480.0);
                     ui.add(
@@ -1307,9 +1649,9 @@ impl FastPdfApp {
         ui.centered_and_justified(|ui| {
             Frame::new()
                 .fill(t.popover)
-                .corner_radius(CornerRadius::same(12))
+                .corner_radius(CornerRadius::same(16))
                 .stroke(Stroke::new(1.0, t.border))
-                .inner_margin(Margin::same(28))
+                .inner_margin(Margin::same(32))
                 .show(ui, |ui| {
                     ui.set_max_width(360.0);
                     ui.vertical_centered(|ui| {
@@ -1320,10 +1662,10 @@ impl FastPdfApp {
                                 .font(TextRole::Body)
                                 .color(t.muted_foreground),
                         );
-                        ui.add_space(16.0);
+                        ui.add_space(18.0);
                         if ui
                             .add(
-                                Button::primary("Open PDF")
+                                fastframe_ui::Button::primary("Open PDF")
                                     .icon(Icon::Open.image(t.primary.foreground, 15.0)),
                             )
                             .clicked()
@@ -1505,7 +1847,7 @@ impl FastPdfApp {
             .id_salt("fastpdf-grid")
             .auto_shrink([false, false])
             .show_rows(ui, row_h + gap, row_count, |ui, row_range| {
-                ui.add_space(16.0);
+                ui.add_space(56.0);
                 for row in row_range {
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
@@ -1521,7 +1863,7 @@ impl FastPdfApp {
 
                             ui.painter().rect_filled(
                                 card_rect,
-                                CornerRadius::same(8),
+                                CornerRadius::same(10),
                                 if is_current || resp.hovered() {
                                     t.secondary.background
                                 } else {
@@ -1531,9 +1873,9 @@ impl FastPdfApp {
                             if is_current {
                                 ui.painter().rect_stroke(
                                     card_rect,
-                                    CornerRadius::same(8),
+                                    CornerRadius::same(10),
                                     Stroke::new(2.0, t.primary.background),
-                                    egui::StrokeKind::Inside,
+                                    StrokeKind::Inside,
                                 );
                             }
 
@@ -1547,11 +1889,11 @@ impl FastPdfApp {
                                     ui.painter(),
                                     tex.id(),
                                     img_rect,
-                                    CornerRadius::same(4),
+                                    CornerRadius::same(6),
                                 );
                             } else {
                                 ui.painter()
-                                    .rect_filled(img_rect, CornerRadius::same(4), t.muted);
+                                    .rect_filled(img_rect, CornerRadius::same(6), t.muted);
                             }
 
                             ui.painter().text(
@@ -1580,7 +1922,7 @@ impl FastPdfApp {
                     });
                     ui.add_space(gap - 6.0);
                 }
-                ui.add_space(54.0);
+                ui.add_space(60.0);
             });
 
         if let Some(p) = jump_to {
@@ -1618,10 +1960,10 @@ impl FastPdfApp {
         let shadow_rect = page_rect.translate(vec2(0.0, 2.0));
         painter.rect_filled(
             shadow_rect,
-            CornerRadius::same(4),
-            Color32::from_black_alpha(if self.dark_mode { 90 } else { 24 }),
+            CornerRadius::same(6),
+            Color32::from_black_alpha(if self.dark_mode { 95 } else { 26 }),
         );
-        painter.rect_filled(page_rect, CornerRadius::same(2), Color32::WHITE);
+        painter.rect_filled(page_rect, CornerRadius::same(3), Color32::WHITE);
 
         let (tex_opt, _exact) = self.cache.best_for_page(page_idx, desired_bucket);
         if let Some(tex) = tex_opt {
@@ -1645,8 +1987,8 @@ impl FastPdfApp {
         let strokes = self.annotations.page_strokes(page_idx);
         for stroke in strokes
             .iter()
-            .filter(|s| s.kind == StrokeKind::Highlighter)
-            .chain(strokes.iter().filter(|s| s.kind == StrokeKind::Pen))
+            .filter(|s| s.kind == InkKind::Highlighter)
+            .chain(strokes.iter().filter(|s| s.kind == InkKind::Pen))
         {
             paint_stroke(painter, page_rect, stroke);
         }
@@ -1694,9 +2036,9 @@ impl FastPdfApp {
                     let norm = to_norm(pos, page_rect);
                     let (rgb, _) = PALETTE[self.active_color_idx()];
                     let (kind, width_rel, alpha) = if self.tool == Tool::Pen {
-                        (StrokeKind::Pen, PEN_WIDTH_REL, 255)
+                        (InkKind::Pen, PEN_WIDTH_REL, 255)
                     } else {
-                        (StrokeKind::Highlighter, HIGHLIGHTER_WIDTH_REL, 88)
+                        (InkKind::Highlighter, HIGHLIGHTER_WIDTH_REL, 88)
                     };
                     self.active_drawing = Some(ActiveDrawing {
                         page: page_idx,
@@ -1721,6 +2063,7 @@ impl FastPdfApp {
                 {
                     self.annotations.add_stroke(active.page, active.stroke);
                     self.last_edit_at = Some(Instant::now());
+                    self.last_activity = Instant::now();
                 }
             }
             Tool::Eraser => {
@@ -1755,14 +2098,13 @@ impl eframe::App for FastPdfApp {
         self.process_worker_events(&ctx);
         self.handle_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);
+        self.update_hud_visibility(&ctx);
         self.maybe_autosave();
 
-        self.show_titlebar(ui);
         fastframe_titlebar::window_menu(frame, &ctx);
 
         self.show_central(ui);
-        self.show_fullscreen_hud(&ctx);
-        self.show_bottom_scrubber_pill(&ctx);
+        self.show_seamless_window_and_hud(ui);
         self.show_search_overlay(&ctx);
         self.show_toast(&ctx);
 
@@ -1774,6 +2116,75 @@ impl eframe::App for FastPdfApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_annotations_if_dirty();
         self.file_writer.flush(fastframe_file::FLUSH_TIMEOUT);
+    }
+}
+
+/// Draws Apple Liquid Glass backdrop, specular upper sheen, ambient shadow, and rim at `idx`.
+fn paint_liquid_glass_at(
+    ui: &mut Ui,
+    idx: egui::layers::ShapeIdx,
+    rect: Rect,
+    radius: CornerRadius,
+    alpha: f32,
+    dark: bool,
+) {
+    let mut shapes = Vec::with_capacity(5);
+
+    // Ambient floating shadow
+    shapes.push(Shape::rect_filled(
+        rect.translate(vec2(0.0, 5.0)).expand(2.0),
+        radius,
+        Color32::from_black_alpha(((if dark { 70.0 } else { 28.0 }) * alpha) as u8),
+    ));
+    shapes.push(Shape::rect_filled(
+        rect.translate(vec2(0.0, 1.5)),
+        radius,
+        Color32::from_black_alpha(((if dark { 55.0 } else { 18.0 }) * alpha) as u8),
+    ));
+
+    // Translucent tinted glass body
+    let body = if dark {
+        Color32::from_rgba_unmultiplied(24, 26, 31, (166.0 * alpha) as u8)
+    } else {
+        Color32::from_rgba_unmultiplied(248, 249, 252, (196.0 * alpha) as u8)
+    };
+    shapes.push(Shape::rect_filled(rect, radius, body));
+
+    // Specular upper refraction sheen
+    let sheen_rect = Rect::from_min_max(
+        rect.min + vec2(2.0, 1.0),
+        pos2(rect.right() - 2.0, rect.top() + rect.height() * 0.48),
+    );
+    let sheen = if dark {
+        Color32::from_white_alpha((18.0 * alpha) as u8)
+    } else {
+        Color32::from_white_alpha((88.0 * alpha) as u8)
+    };
+    shapes.push(Shape::rect_filled(sheen_rect, radius, sheen));
+
+    // Luminous glass rim
+    let rim = if dark {
+        Color32::from_white_alpha((58.0 * alpha) as u8)
+    } else {
+        Color32::from_white_alpha((185.0 * alpha) as u8)
+    };
+    shapes.push(Shape::rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, rim),
+        StrokeKind::Inside,
+    ));
+
+    ui.painter().set(idx, Shape::Vec(shapes));
+}
+
+fn trim_title(title: &str, max_chars: usize) -> String {
+    let mut chars = title.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -1795,8 +2206,8 @@ fn paint_stroke(painter: &egui::Painter, page_rect: Rect, stroke: &InkStroke) {
         return;
     }
     let alpha = match stroke.kind {
-        StrokeKind::Highlighter => stroke.color[3].min(88),
-        StrokeKind::Pen => stroke.color[3],
+        InkKind::Highlighter => stroke.color[3].min(88),
+        InkKind::Pen => stroke.color[3],
     };
     let color = Color32::from_rgba_unmultiplied(
         stroke.color[0],
