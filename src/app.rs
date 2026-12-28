@@ -81,6 +81,8 @@ pub struct FastPdfApp {
     pan_offset: Vec2,
     fit_mode: bool,
     last_viewport_size: Vec2,
+    grid_cols: usize,
+    pending_grid_scroll: bool,
 
     hud_pinned_off: bool,
     hud_alpha: f32,
@@ -151,6 +153,8 @@ impl FastPdfApp {
             pan_offset: Vec2::ZERO,
             fit_mode: true,
             last_viewport_size: Vec2::ZERO,
+            grid_cols: 4,
+            pending_grid_scroll: false,
 
             hud_pinned_off: false,
             hud_alpha: 1.0,
@@ -626,16 +630,57 @@ impl FastPdfApp {
             self.pending_scroll_to_page = Some(self.current_page);
         }
 
-        if self.view_mode != ViewMode::Grid && !self.pages.is_empty() {
+        if self.view_mode == ViewMode::Grid && !self.pages.is_empty() {
+            let cols = self.grid_cols.max(1);
+            let mut moved = false;
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D) || i.consume_key(Modifiers::NONE, Key::ArrowRight))
+                && self.current_page + 1 < self.pages.len()
+            {
+                self.current_page += 1;
+                moved = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::A) || i.consume_key(Modifiers::NONE, Key::ArrowLeft))
+                && self.current_page > 0
+            {
+                self.current_page -= 1;
+                moved = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S) || i.consume_key(Modifiers::NONE, Key::ArrowDown))
+                && self.current_page + cols < self.pages.len()
+            {
+                self.current_page += cols;
+                moved = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::W) || i.consume_key(Modifiers::NONE, Key::ArrowUp))
+                && self.current_page >= cols
+            {
+                self.current_page -= cols;
+                moved = true;
+            }
+            if moved {
+                self.pending_grid_scroll = true;
+                if !self.page_jump_focused {
+                    self.page_jump_buf = format!("{}", self.current_page + 1);
+                }
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Space)) {
+                self.view_mode = ViewMode::Single;
+            }
+        } else if self.view_mode != ViewMode::Grid && !self.pages.is_empty() {
+            let single_fit = self.view_mode == ViewMode::Single && self.fit_mode;
             let next = ctx.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, Key::ArrowRight)
                     || i.consume_key(Modifiers::NONE, Key::PageDown)
                     || i.consume_key(Modifiers::NONE, Key::Space)
+                    || (self.fit_mode && i.consume_key(Modifiers::NONE, Key::D))
+                    || (single_fit && i.consume_key(Modifiers::NONE, Key::S))
             });
             let prev = ctx.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, Key::ArrowLeft)
                     || i.consume_key(Modifiers::NONE, Key::PageUp)
                     || i.consume_key(Modifiers::SHIFT, Key::Space)
+                    || (self.fit_mode && i.consume_key(Modifiers::NONE, Key::A))
+                    || (single_fit && i.consume_key(Modifiers::NONE, Key::W))
             });
             let home = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home));
             let end = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End));
@@ -1785,6 +1830,30 @@ impl FastPdfApp {
             }
         }
 
+        if !self.fit_mode && !ui.ctx().egui_wants_keyboard_input() {
+            let (pan_dir, dt, shift) = ui.input(|i| {
+                let mut dir = Vec2::ZERO;
+                if i.key_down(Key::W) || i.key_down(Key::ArrowUp) {
+                    dir.y += 1.0;
+                }
+                if i.key_down(Key::S) || i.key_down(Key::ArrowDown) {
+                    dir.y -= 1.0;
+                }
+                if i.key_down(Key::A) {
+                    dir.x += 1.0;
+                }
+                if i.key_down(Key::D) {
+                    dir.x -= 1.0;
+                }
+                (dir, i.stable_dt.min(0.05), i.modifiers.shift)
+            });
+            if pan_dir != Vec2::ZERO {
+                let speed = if shift { 1600.0 } else { 900.0 };
+                self.pan_offset += pan_dir.normalized() * speed * dt;
+                ui.ctx().request_repaint();
+            }
+        }
+
         let draw_w = fit_w * if self.fit_mode { 1.0 } else { self.zoom };
         let draw_h = draw_w * aspect;
         if self.fit_mode {
@@ -1850,6 +1919,23 @@ impl FastPdfApp {
         let mut best_center_dist = f32::MAX;
 
         scroll_area.show_viewport(ui, |ui, vp_rect| {
+            if !ui.ctx().egui_wants_keyboard_input() {
+                let (scroll_dir, dt, shift) = ui.input(|i| {
+                    let mut dy = 0.0f32;
+                    if i.key_down(Key::W) || i.key_down(Key::ArrowUp) {
+                        dy += 1.0;
+                    }
+                    if i.key_down(Key::S) || i.key_down(Key::ArrowDown) {
+                        dy -= 1.0;
+                    }
+                    (dy, i.stable_dt.min(0.05), i.modifiers.shift)
+                });
+                if scroll_dir != 0.0 {
+                    let speed = if shift { 1800.0 } else { 1000.0 };
+                    ui.scroll_with_delta(vec2(0.0, scroll_dir * speed * dt));
+                    ui.ctx().request_repaint();
+                }
+            }
             let canvas_w = (page_w + 32.0).max(vp_rect.width());
             let (canvas_rect, _) = ui.allocate_exact_size(vec2(canvas_w, total_h), Sense::hover());
             let view_mid_y = vp_rect.center().y;
@@ -1898,6 +1984,7 @@ impl FastPdfApp {
         let t = tokens(ui.ctx());
         let avail_w = (ui.available_width() - 32.0).max(200.0);
         let cols = (avail_w / 230.0).floor().max(2.0) as usize;
+        self.grid_cols = cols;
         let gap = 12.0;
         let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
         let avg_aspect = self
@@ -1909,10 +1996,18 @@ impl FastPdfApp {
         let row_count = self.pages.len().div_ceil(cols);
         let mut jump_to = None;
 
-        egui::ScrollArea::vertical()
+        let mut scroll_area = egui::ScrollArea::vertical()
             .id_salt("fastpdf-grid")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h + gap, row_count, |ui, row_range| {
+            .auto_shrink([false, false]);
+        if self.pending_grid_scroll {
+            self.pending_grid_scroll = false;
+            let target_row = self.current_page / cols;
+            let avail_h = ui.available_height();
+            let target_y = (target_row as f32 * (row_h + gap) - avail_h * 0.35).max(0.0);
+            scroll_area = scroll_area.vertical_scroll_offset(target_y);
+        }
+
+        scroll_area.show_rows(ui, row_h + gap, row_count, |ui, row_range| {
                 ui.add_space(56.0);
                 for row in row_range {
                     ui.horizontal(|ui| {
