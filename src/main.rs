@@ -17,7 +17,7 @@ fn main() -> eframe::Result {
 
     let app_icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok();
 
-    let make_options = |renderer| {
+    let make_options = move || {
         let mut viewport = egui::ViewportBuilder::default()
             .with_title("fastpdf")
             .with_decorations(!fastframe_titlebar::enabled())
@@ -28,27 +28,18 @@ fn main() -> eframe::Result {
             viewport = viewport.with_icon(icon);
         }
         eframe::NativeOptions {
-            renderer,
             viewport,
             ..Default::default()
         }
     };
 
-    // Prefer wgpu (DX12 flip-model on Windows) for tear/shutter-free fullscreen transitions;
-    // fall back to fastframe-graphics (glow/wgpu) if wgpu cannot open a surface.
-    let pdf_for_wgpu = initial_pdf.clone();
-    match eframe::run_native(
-        "fastpdf",
-        make_options(eframe::Renderer::Wgpu),
-        Box::new(move |cc| Ok(Box::new(FastPdfApp::new(cc, pdf_for_wgpu)))),
-    ) {
-        Ok(()) => Ok(()),
-        Err(_) => fastframe_graphics::Graphics::new("fastpdf").run_native(
-            || make_options(eframe::Renderer::Glow),
-            move || {
-                let pdf = initial_pdf.clone();
-                Box::new(move |cc| Ok(Box::new(FastPdfApp::new(cc, pdf))))
-            },
-        ),
-    }
+    // Glow initializes in ~100ms on Windows (no slow DX12/Vulkan adapter & shader startup),
+    // and fastframe-graphics falls back to Wgpu automatically if OpenGL 2.0+ is unavailable.
+    fastframe_graphics::Graphics::new("fastpdf").run_native(
+        make_options,
+        move || {
+            let pdf = initial_pdf.clone();
+            Box::new(move |cc| Ok(Box::new(FastPdfApp::new(cc, pdf))))
+        },
+    )
 }

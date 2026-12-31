@@ -116,10 +116,25 @@ impl FastPdfApp {
         fastframe_icons::install::<Icon>(&cc.egui_ctx);
         fastframe_titlebar::install(&cc.egui_ctx);
 
-        let mut fonts = fastframe_fonts::FontSetup::default().definitions();
+        // Load bundled Inter immediately (0ms) instead of scanning 700+ C:\Windows\Fonts on UI thread;
+        // warm system script fallbacks asynchronously after first frame.
+        let mut fonts = fastframe_fonts::FontSetup::default()
+            .system_fallbacks(false)
+            .definitions();
         let rendering = fastframe_text::detect();
         rendering.apply_to(&mut fonts);
         cc.egui_ctx.set_fonts(fonts);
+
+        let bg_ctx = cc.egui_ctx.clone();
+        std::thread::Builder::new()
+            .name("fastpdf-fonts".into())
+            .spawn(move || {
+                let mut full = fastframe_fonts::FontSetup::default().definitions();
+                rendering.apply_to(&mut full);
+                bg_ctx.set_fonts(full);
+                bg_ctx.request_repaint();
+            })
+            .ok();
 
         fastframe_ui::set_look(&cc.egui_ctx, Look::studio().egui_visuals(true));
         cc.egui_ctx.set_theme(egui::Theme::Dark);
@@ -236,7 +251,8 @@ impl FastPdfApp {
         self.last_activity = Instant::now();
 
         self.save_last_opened_path(&path);
-        self.worker.open(self.doc_id, path);
+        self.worker
+            .open(self.doc_id, path, self.current_page, 1408);
     }
 
     fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
@@ -440,7 +456,9 @@ impl FastPdfApp {
                 WorkerEvent::Opened {
                     doc_id,
                     path,
-                    pages,
+                    page_count,
+                    initial_page,
+                    initial_meta,
                 } => {
                     if doc_id != self.doc_id {
                         continue;
@@ -451,10 +469,24 @@ impl FastPdfApp {
                         .unwrap_or("fastpdf");
                     ctx.send_viewport_cmd(ViewportCommand::Title(format!("{title} — fastpdf")));
                     self.pdf_path = Some(path);
-                    self.pages = pages;
+                    self.pages = vec![initial_meta; page_count];
                     if !self.pages.is_empty() {
-                        self.current_page = self.current_page.min(self.pages.len() - 1);
+                        self.current_page = initial_page.min(self.pages.len() - 1);
                         self.page_jump_buf = format!("{}", self.current_page + 1);
+                    }
+                }
+                WorkerEvent::PageMetasBatch {
+                    doc_id,
+                    start,
+                    metas,
+                } => {
+                    if doc_id != self.doc_id {
+                        continue;
+                    }
+                    for (offset, meta) in metas.into_iter().enumerate() {
+                        if let Some(slot) = self.pages.get_mut(start + offset) {
+                            *slot = meta;
+                        }
                     }
                 }
                 WorkerEvent::OpenFailed { error } => {
@@ -755,6 +787,7 @@ impl FastPdfApp {
     fn show_mac_right_pill(&mut self, ctx: &egui::Context, alpha: f32, slide_y: f32) {
         let t = tokens(ctx);
         let has_doc = !self.pages.is_empty();
+        let compact = ctx.content_rect().width() < 980.0;
 
         egui::Area::new(egui::Id::unique("fastpdf-mac-right-pill"))
             .order(Order::Foreground)
@@ -762,22 +795,24 @@ impl FastPdfApp {
             .show(ctx, |ui| {
                 let glass_idx = ui.painter().add(Shape::Noop);
                 let inner_resp = Frame::new()
-                    .inner_margin(Margin::symmetric(12, 7))
+                    .inner_margin(Margin::symmetric(if compact { 10 } else { 12 }, 7))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.spacing_mut().item_spacing.x = if compact { 6.0 } else { 8.0 };
 
-                            let title_text = if has_doc {
-                                trim_title(&self.pdf_title, 18)
-                            } else {
-                                "fastpdf".to_owned()
-                            };
-                            ui.add(
-                                Label::new(title_text)
-                                    .font(TextRole::Headline)
-                                    .color(t.foreground.gamma_multiply(alpha))
-                                    .max_lines(1),
-                            );
+                            if !compact {
+                                let title_text = if has_doc {
+                                    trim_title(&self.pdf_title, 18)
+                                } else {
+                                    "fastpdf".to_owned()
+                                };
+                                ui.add(
+                                    Label::new(title_text)
+                                        .font(TextRole::Headline)
+                                        .color(t.foreground.gamma_multiply(alpha))
+                                        .max_lines(1),
+                                );
+                            }
 
                             if self.glass_icon_button(
                                 ui,
@@ -942,17 +977,25 @@ impl FastPdfApp {
         let t = tokens(ctx);
         let fg = t.foreground.gamma_multiply(alpha);
         let muted = t.muted_foreground.gamma_multiply(alpha);
+        let screen_w = ctx.content_rect().width();
+        let compact = !is_fs && screen_w < 980.0;
+        let tight = screen_w < 780.0;
+        let (anchor, offset) = if compact {
+            (egui::Align2::LEFT_TOP, vec2(12.0, 12.0 + slide_y))
+        } else {
+            (egui::Align2::CENTER_TOP, vec2(0.0, 12.0 + slide_y))
+        };
 
         egui::Area::new(egui::Id::unique("fastpdf-glass-tools"))
             .order(Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 12.0 + slide_y))
+            .anchor(anchor, offset)
             .show(ctx, |ui| {
                 let glass_idx = ui.painter().add(Shape::Noop);
                 let inner_resp = Frame::new()
-                    .inner_margin(Margin::symmetric(10, 5))
+                    .inner_margin(Margin::symmetric(if tight { 7 } else { 10 }, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.spacing_mut().item_spacing.x = if tight { 1.5 } else { 3.0 };
 
                             if is_fs {
                                 if self.glass_icon_button(
@@ -1274,7 +1317,9 @@ impl FastPdfApp {
         let t = tokens(ctx);
         let page_count = self.pages.len();
         let screen = ctx.content_rect();
-        let pill_w = (screen.width() * 0.52).clamp(300.0, 680.0);
+        let pill_w = (screen.width() - 28.0)
+            .min((screen.width() * 0.56).max(320.0))
+            .clamp(220.0, 680.0);
         let slide_y = 10.0 * (1.0 - alpha);
         let mut jump_to = None;
 
@@ -1528,23 +1573,24 @@ impl FastPdfApp {
         }
         let t = tokens(ctx);
         let screen = ctx.content_rect();
+        let box_w = (screen.width() - 24.0).clamp(240.0, 320.0);
         let mut jump_to = None;
         let mut close_search = false;
 
         egui::Area::new(egui::Id::unique("fastpdf-search-box"))
             .order(Order::Foreground)
             .fixed_pos(pos2(
-                (screen.right() - 336.0).max(screen.left() + 12.0),
+                (screen.right() - box_w - 14.0).max(screen.left() + 12.0),
                 58.0,
             ))
             .show(ctx, |ui| {
                 let glass_idx = ui.painter().add(Shape::Noop);
                 let inner_resp = Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
-                    ui.set_width(316.0);
+                    ui.set_width(box_w - 20.0);
                     ui.horizontal(|ui| {
                         let input_resp = Input::search(&mut self.search_query)
                             .placeholder("Find in slides...")
-                            .width(210.0)
+                            .width((box_w - 110.0).max(120.0))
                             .small()
                             .show(ui);
                         if self.focus_search_next {
@@ -1764,7 +1810,7 @@ impl FastPdfApp {
                 .stroke(Stroke::new(1.0, t.border))
                 .inner_margin(Margin::same(32))
                 .show(ui, |ui| {
-                    ui.set_max_width(360.0);
+                    ui.set_max_width((ui.available_width() - 32.0).min(360.0));
                     ui.vertical_centered(|ui| {
                         ui.add(Label::new("fastpdf").font(TextRole::Title).color(t.foreground));
                         ui.add_space(6.0);
@@ -1810,13 +1856,37 @@ impl FastPdfApp {
             max_h / aspect
         };
 
-        let (scroll_delta, ctrl_down) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl));
+        let (zoom_delta, scroll_delta, ctrl_down, hover_pos) = ui.input(|i| {
+            (
+                i.zoom_delta(),
+                i.smooth_scroll_delta,
+                i.modifiers.ctrl,
+                i.pointer.hover_pos(),
+            )
+        });
         let hovered_viewport = ui.rect_contains_pointer(viewport);
         if hovered_viewport {
-            if ctrl_down && scroll_delta.y.abs() > 0.1 {
-                self.fit_mode = false;
-                let factor = (1.0 + scroll_delta.y * 0.0025).clamp(0.8, 1.25);
-                self.zoom_target = (self.zoom_target * factor).clamp(0.25, 5.0);
+            // egui converts Ctrl+Scroll Wheel and pinch gestures into `zoom_delta()`
+            let wheel_zoom = if (zoom_delta - 1.0).abs() > 0.001 {
+                Some(zoom_delta)
+            } else if ctrl_down && scroll_delta.y.abs() > 0.1 {
+                Some((1.0 + scroll_delta.y * 0.0025).clamp(0.8, 1.25))
+            } else {
+                None
+            };
+
+            if let Some(factor) = wheel_zoom {
+                let old_zoom = if self.fit_mode { 1.0 } else { self.zoom_target };
+                let new_zoom = (old_zoom * factor).clamp(0.25, 5.0);
+                if (new_zoom - old_zoom).abs() > 0.0005 {
+                    if let Some(cursor) = hover_pos {
+                        let rel = cursor - (viewport.center() + self.pan_offset);
+                        self.pan_offset -= rel * (new_zoom / old_zoom - 1.0);
+                    }
+                    self.fit_mode = false;
+                    self.zoom_target = new_zoom;
+                    self.last_activity = Instant::now();
+                }
             } else if !ctrl_down && self.fit_mode && scroll_delta.y.abs() > 24.0 {
                 if scroll_delta.y < 0.0 && page_idx + 1 < self.pages.len() {
                     self.go_to_page(page_idx + 1);
@@ -1871,8 +1941,15 @@ impl FastPdfApp {
         );
 
         let ppp = ui.ctx().pixels_per_point();
-        let desired_bucket = quantize_width_px(draw_w * ppp);
-        self.request_page_and_neighbors(page_idx, desired_bucket);
+        let target_draw_w = fit_w * if self.fit_mode { 1.0 } else { self.zoom_target };
+        let desired_bucket = quantize_width_px(target_draw_w * ppp);
+        let animating_zoom = !self.fit_mode && (self.zoom_target - self.zoom).abs() > 0.02;
+        if animating_zoom {
+            self.cache
+                .ensure_page(&self.worker, self.doc_id, page_idx, desired_bucket, true);
+        } else {
+            self.request_page_and_neighbors(page_idx, desired_bucket);
+        }
 
         let resp = ui.allocate_rect(viewport, Sense::click_and_drag());
         if resp.double_clicked() && self.tool == Tool::Hand {
@@ -1884,18 +1961,26 @@ impl FastPdfApp {
 
     fn show_continuous(&mut self, ui: &mut Ui) {
         let viewport = ui.available_rect_before_wrap();
-        let (scroll_delta, ctrl_down) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl));
-        if ctrl_down && ui.rect_contains_pointer(viewport) && scroll_delta.y.abs() > 0.1 {
-            self.fit_mode = false;
-            let factor = (1.0 + scroll_delta.y * 0.0025).clamp(0.8, 1.25);
-            self.zoom_target = (self.zoom_target * factor).clamp(0.25, 4.0);
+        let (zoom_delta, scroll_delta, ctrl_down) =
+            ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.ctrl));
+        if ui.rect_contains_pointer(viewport) {
+            if (zoom_delta - 1.0).abs() > 0.001 {
+                self.fit_mode = false;
+                self.zoom_target = (self.zoom_target * zoom_delta).clamp(0.25, 4.0);
+                self.last_activity = Instant::now();
+            } else if ctrl_down && scroll_delta.y.abs() > 0.1 {
+                self.fit_mode = false;
+                let factor = (1.0 + scroll_delta.y * 0.0025).clamp(0.8, 1.25);
+                self.zoom_target = (self.zoom_target * factor).clamp(0.25, 4.0);
+            }
         }
 
         let base_w = (viewport.width() - 32.0).clamp(240.0, 1280.0);
         let page_w = base_w * if self.fit_mode { 1.0 } else { self.zoom };
+        let target_page_w = base_w * if self.fit_mode { 1.0 } else { self.zoom_target };
         let gap = 12.0;
         let ppp = ui.ctx().pixels_per_point();
-        let desired_bucket = quantize_width_px(page_w * ppp);
+        let desired_bucket = quantize_width_px(target_page_w * ppp);
 
         let mut page_tops = Vec::with_capacity(self.pages.len());
         let mut total_h = 12.0f32;
@@ -1983,7 +2068,7 @@ impl FastPdfApp {
     fn show_grid(&mut self, ui: &mut Ui) {
         let t = tokens(ui.ctx());
         let avail_w = (ui.available_width() - 32.0).max(200.0);
-        let cols = (avail_w / 230.0).floor().max(2.0) as usize;
+        let cols = (avail_w / 210.0).floor().clamp(1.0, 8.0) as usize;
         self.grid_cols = cols;
         let gap = 12.0;
         let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;

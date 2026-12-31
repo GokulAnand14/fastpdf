@@ -16,8 +16,10 @@ pub const THUMBNAIL_WIDTH_PX: u32 = 260;
 pub const RENDER_WIDTH_STEP_PX: u32 = 128;
 /// Maximum high-resolution page textures retained in the GPU/RAM LRU cache.
 const MAX_CACHED_PAGES: usize = 24;
+/// Pages whose metadata is populated per chunk while yielding to primary renders.
+const META_BATCH_SIZE: usize = 24;
 
-/// Static metadata for a single PDF page, extracted upfront when opening a document.
+/// Static metadata for a single PDF page.
 #[derive(Clone, Copy, Debug)]
 pub struct PageMeta {
     pub width_pt: f32,
@@ -48,7 +50,14 @@ pub enum WorkerEvent {
     Opened {
         doc_id: u64,
         path: PathBuf,
-        pages: Vec<PageMeta>,
+        page_count: usize,
+        initial_page: usize,
+        initial_meta: PageMeta,
+    },
+    PageMetasBatch {
+        doc_id: u64,
+        start: usize,
+        metas: Vec<PageMeta>,
     },
     OpenFailed {
         error: String,
@@ -89,6 +98,13 @@ struct PageJob {
     priority: Priority,
 }
 
+struct OpenRequest {
+    doc_id: u64,
+    path: PathBuf,
+    initial_page: usize,
+    initial_width_px: u32,
+}
+
 struct ExportJob {
     src: PathBuf,
     dst: PathBuf,
@@ -98,7 +114,7 @@ struct ExportJob {
 #[derive(Default)]
 struct Mailbox {
     shutdown: bool,
-    open_request: Option<(u64, PathBuf)>,
+    open_request: Option<OpenRequest>,
     active_doc_id: u64,
     page_jobs: Vec<PageJob>,
     thumb_jobs: VecDeque<(u64, usize)>,
@@ -131,11 +147,16 @@ impl PdfWorker {
         }
     }
 
-    pub fn open(&self, doc_id: u64, path: PathBuf) {
+    pub fn open(&self, doc_id: u64, path: PathBuf, initial_page: usize, initial_width_px: u32) {
         let (lock, cv) = &*self.mailbox;
         let mut mb = lock.lock().expect("mailbox lock");
         mb.active_doc_id = doc_id;
-        mb.open_request = Some((doc_id, path));
+        mb.open_request = Some(OpenRequest {
+            doc_id,
+            path,
+            initial_page,
+            initial_width_px,
+        });
         mb.page_jobs.clear();
         mb.thumb_jobs.clear();
         mb.search_job = None;
@@ -154,7 +175,6 @@ impl PdfWorker {
         if mb.active_doc_id != doc_id {
             return;
         }
-        // Keep queue tight so fast scrubbing always renders the freshest target first.
         if let Some(existing) = mb
             .page_jobs
             .iter_mut()
@@ -167,7 +187,6 @@ impl PdfWorker {
             return;
         }
         if is_primary {
-            // Demote older primary jobs so the latest page always wins.
             for j in &mut mb.page_jobs {
                 if j.priority == Priority::Primary && j.page != page {
                     j.priority = Priority::Prefetch;
@@ -179,9 +198,9 @@ impl PdfWorker {
                 .page_jobs
                 .iter()
                 .position(|j| j.priority == Priority::Prefetch)
-            {
-                mb.page_jobs.remove(pos);
-            }
+        {
+            mb.page_jobs.remove(pos);
+        }
         mb.page_jobs.push(PageJob {
             doc_id,
             page,
@@ -250,22 +269,23 @@ impl Drop for PdfWorker {
 
 enum NextWork {
     Shutdown,
-    Open(u64, PathBuf),
+    Open(OpenRequest),
     Export(ExportJob),
     Page(PageJob),
     Thumb(u64, usize),
     Search(u64, String),
+    MetaBatch,
 }
 
-fn pop_next_work(mailbox: &(Mutex<Mailbox>, Condvar)) -> NextWork {
+fn pop_next_work(mailbox: &(Mutex<Mailbox>, Condvar), has_pending_metas: bool) -> NextWork {
     let (lock, cv) = mailbox;
     let mut mb = lock.lock().expect("mailbox lock");
     loop {
         if mb.shutdown {
             return NextWork::Shutdown;
         }
-        if let Some((doc_id, path)) = mb.open_request.take() {
-            return NextWork::Open(doc_id, path);
+        if let Some(req) = mb.open_request.take() {
+            return NextWork::Open(req);
         }
         if let Some(export) = mb.export_job.take() {
             return NextWork::Export(export);
@@ -287,6 +307,9 @@ fn pop_next_work(mailbox: &(Mutex<Mailbox>, Condvar)) -> NextWork {
         if let Some((doc_id, query)) = mb.search_job.take() {
             return NextWork::Search(doc_id, query);
         }
+        if has_pending_metas {
+            return NextWork::MetaBatch;
+        }
         mb = cv.wait(mb).expect("mailbox condvar wait");
     }
 }
@@ -294,9 +317,10 @@ fn pop_next_work(mailbox: &(Mutex<Mailbox>, Condvar)) -> NextWork {
 fn bind_pdfium() -> Result<Pdfium, String> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent() {
-            candidates.push(Pdfium::pdfium_platform_library_name_at_path(dir));
-        }
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(Pdfium::pdfium_platform_library_name_at_path(dir));
+    }
     candidates.push(Pdfium::pdfium_platform_library_name_at_path("./"));
 
     for candidate in candidates {
@@ -329,38 +353,106 @@ fn worker_loop(
 
     let mut current_doc: Option<(u64, PdfDocument<'_>)> = None;
     let mut text_cache: Vec<Option<String>> = Vec::new();
+    let mut meta_cursor: usize = 0;
+    let mut meta_total: usize = 0;
 
     loop {
-        match pop_next_work(&mailbox) {
+        let has_pending_metas = current_doc.is_some() && meta_cursor < meta_total;
+        match pop_next_work(&mailbox, has_pending_metas) {
             NextWork::Shutdown => break,
-            NextWork::Open(doc_id, path) => {
+            NextWork::Open(req) => {
                 current_doc = None;
                 text_cache.clear();
-                match pdfium.load_pdf_from_file(&path, None) {
+                meta_cursor = 0;
+                meta_total = 0;
+
+                match pdfium.load_pdf_from_file(&req.path, None) {
                     Ok(doc) => {
-                        let pages: Vec<PageMeta> = doc
+                        let page_count = doc.pages().len() as usize;
+                        let initial_page = if page_count == 0 {
+                            0
+                        } else {
+                            req.initial_page.min(page_count - 1)
+                        };
+                        let initial_meta = doc
                             .pages()
-                            .iter()
+                            .get((initial_page as u16).into())
                             .map(|p| PageMeta {
                                 width_pt: p.width().value,
                                 height_pt: p.height().value,
                             })
-                            .collect();
-                        text_cache = vec![None; pages.len()];
-                        current_doc = Some((doc_id, doc));
+                            .unwrap_or(PageMeta {
+                                width_pt: 1280.0,
+                                height_pt: 720.0,
+                            });
+
+                        text_cache = vec![None; page_count];
+                        meta_total = page_count;
+                        meta_cursor = 0;
+
                         let _ = tx.send(WorkerEvent::Opened {
-                            doc_id,
-                            path,
-                            pages,
+                            doc_id: req.doc_id,
+                            path: req.path,
+                            page_count,
+                            initial_page,
+                            initial_meta,
                         });
+                        ctx.request_repaint();
+
+                        // Render the landing slide immediately before scanning remaining page metadata.
+                        if page_count > 0
+                            && let Some(image) =
+                                render_page_image(&doc, initial_page, req.initial_width_px)
+                        {
+                            let _ = tx.send(WorkerEvent::Rendered {
+                                doc_id: req.doc_id,
+                                page: initial_page,
+                                width_bucket: req.initial_width_px,
+                                is_thumb: false,
+                                image,
+                            });
+                            ctx.request_repaint();
+                        }
+
+                        current_doc = Some((req.doc_id, doc));
                     }
                     Err(err) => {
                         let _ = tx.send(WorkerEvent::OpenFailed {
-                            error: format!("Failed to open {}: {err}", path.display()),
+                            error: format!("Failed to open {}: {err}", req.path.display()),
                         });
+                        ctx.request_repaint();
                     }
                 }
-                ctx.request_repaint();
+            }
+            NextWork::MetaBatch => {
+                if let Some((doc_id, doc)) = &current_doc {
+                    let start = meta_cursor;
+                    let end = (start + META_BATCH_SIZE).min(meta_total);
+                    let mut metas = Vec::with_capacity(end - start);
+                    for idx in start..end {
+                        let meta = doc
+                            .pages()
+                            .get((idx as u16).into())
+                            .map(|p| PageMeta {
+                                width_pt: p.width().value,
+                                height_pt: p.height().value,
+                            })
+                            .unwrap_or(PageMeta {
+                                width_pt: 1280.0,
+                                height_pt: 720.0,
+                            });
+                        metas.push(meta);
+                    }
+                    meta_cursor = end;
+                    let _ = tx.send(WorkerEvent::PageMetasBatch {
+                        doc_id: *doc_id,
+                        start,
+                        metas,
+                    });
+                    if meta_cursor == meta_total {
+                        ctx.request_repaint();
+                    }
+                }
             }
             NextWork::Export(job) => {
                 let ev = match export_annotated_pdf(&pdfium, &job.src, &job.dst, &job.doc) {
@@ -430,7 +522,6 @@ fn worker_loop(
                 let mut hits = Vec::new();
                 let page_count = doc.pages().len() as usize;
                 for page_idx in 0..page_count {
-                    // Yield immediately if user switched docs or started a newer search.
                     {
                         let (lock, _) = &*mailbox;
                         let mb = lock.lock().expect("mailbox lock");
@@ -566,11 +657,7 @@ impl PageTextureCache {
         self.tick += 1;
         if is_thumb {
             self.pending_thumbs.remove(&page);
-            let tex = ctx.load_texture(
-                format!("thumb-{page}"),
-                image,
-                TextureOptions::LINEAR,
-            );
+            let tex = ctx.load_texture(format!("thumb-{page}"), image, TextureOptions::LINEAR);
             self.thumbnails.insert(page, tex);
         } else {
             self.pending_pages.remove(&(page, width_bucket));
@@ -614,7 +701,6 @@ impl PageTextureCache {
             return (tex, true);
         }
 
-        // Fall back to any cached high-res bucket for this page (closest width first).
         let fallback_key = self
             .pages
             .keys()
@@ -626,7 +712,6 @@ impl PageTextureCache {
             return (tex, false);
         }
 
-        // Fall back to thumbnail while high-res renders.
         (self.thumbnails.get(&page), false)
     }
 
@@ -649,9 +734,10 @@ impl PageTextureCache {
         }
         self.tick += 1;
         if let Some(&req_tick) = self.pending_pages.get(&(page, width_bucket))
-            && self.tick - req_tick < 120 {
-                return;
-            }
+            && self.tick - req_tick < 120
+        {
+            return;
+        }
         self.pending_pages.insert((page, width_bucket), self.tick);
         worker.request_page(doc_id, page, width_bucket, is_primary);
     }
@@ -663,9 +749,10 @@ impl PageTextureCache {
         }
         self.tick += 1;
         if let Some(&req_tick) = self.pending_thumbs.get(&page)
-            && self.tick - req_tick < 180 {
-                return;
-            }
+            && self.tick - req_tick < 180
+        {
+            return;
+        }
         self.pending_thumbs.insert(page, self.tick);
         worker.request_thumb(doc_id, page);
     }

@@ -1,5 +1,5 @@
 #define MyAppName "fastpdf"
-#define MyAppVersion "0.3.1"
+#define MyAppVersion "0.3.2"
 #define MyAppPublisher "GokulAnand14"
 #define MyAppURL "https://github.com/GokulAnand14/fastpdf"
 #define MyAppExeName "fastpdf.exe"
